@@ -1,0 +1,49 @@
+# Engineering Guidelines
+
+## Development Workflow
+
+- Use OpenSpec for new features and changes to system behavior.
+- Review relevant specifications before implementation.
+- Obtain approval for significant architectural decisions before implementation.
+- Implement changes incrementally.
+- Keep OpenSpec tasks synchronized with actual implementation progress.
+- Validate the implementation before archiving a change.
+
+## Architecture
+
+- Prefer simple, modular and maintainable solutions.
+- Follow separation of concerns and explicit module boundaries.
+- Avoid premature abstractions and unnecessary dependencies.
+- Keep business logic independent of infrastructure where practical.
+- Document significant architectural decisions.
+
+## Code Quality
+
+- Write readable, type-safe and testable code.
+- Follow existing project conventions.
+- Add tests for new functionality and bug fixes.
+- Run relevant tests and static analysis after changes.
+- Do not modify unrelated code.
+
+## Security
+
+- Never commit credentials, API keys or secrets.
+- Treat external input as untrusted.
+- Never execute untrusted user code directly on the host.
+- Apply least privilege and resource isolation.
+
+## Agent Collaboration
+
+- Keep development workflows independent of specific AI providers and coding agents.
+- Use repository files as the persistent source of shared context.
+- Do not rely on context from previous agent sessions.
+- Review active OpenSpec changes and unfinished tasks when resuming work.
+- Avoid overwriting changes made by other agents.
+- Report completed work, verification results and outstanding issues.
+- Ask for clarification when requirements are ambiguous.
+
+## SDLC Workflow
+
+Follow the development lifecycle defined in `harness/workflows/sdlc.md`.
+
+All agents must respect artifact dependencies, approval gates and applicable quality gates.

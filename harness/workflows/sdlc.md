@@ -1,0 +1,75 @@
+# Software Development Lifecycle
+
+## Principles
+
+- The workflow is independent of coding agents, LLM providers,  and orchestration tools.
+- OpenSpec is the source of truth for requirements and changes.
+- Agents communicate through shared artifacts, not conversation summaries.
+- Every stage has explicit inputs, outputs and completion criteria.
+- Independent tasks may be executed in parallel.
+
+## Stages
+
+| Stage | Role | Output |
+|---|---|---|
+| Requirements | Product Analyst | Proposal, specifications, acceptance criteria |
+| UI/UX Design | Designer | UI specification, user flows, mockups |
+| Architecture | Architect | Technical design, API contracts |
+| Planning | Planner | Tasks, dependencies, artifact references |
+| Implementation | Developers | Source code, unit tests |
+| Testing | QA Engineer | Test results, defects |
+| Code Review | Code Reviewer | Review findings |
+| Design Review | Design Reviewer | Visual and UX findings |
+| Security Review | Security Reviewer | Security findings |
+| Release | Release Engineer | Verified release candidate |
+
+## Artifact Handover
+
+- Every implementation task must reference its original requirements.
+- Frontend tasks must reference the original UI design artifacts.
+- Backend and frontend tasks must reference relevant API contracts.
+- Agents must read referenced artifacts before starting work.
+- Summaries must not replace original source artifacts.
+- Changes to approved artifacts require revalidation of dependent work.
+
+## Approval Gates
+
+- Significant requirements, UX and architecture changes require
+  human approval before implementation.
+- Implementation cannot be considered complete until applicable
+  quality gates have passed.
+- Releases require human approval.
+
+## Feedback Loops
+
+- Implementation defects return to the Developer.
+- Visual defects return to the Frontend Developer.
+- Architecture defects return to the Architect.
+- Requirement ambiguities return to the Product Analyst.
+- Re-run affected checks after corrections.
+
+## Execution Modes
+
+### Single Agent
+
+Execute stages sequentially, switching roles and models as needed.
+
+### Multi-Agent
+
+Execute independent stages and tasks in parallel.
+Respect artifact dependencies and isolate concurrent code changes.
+
+Both modes must produce equivalent required artifacts and pass
+the same quality gates.
+
+## Adaptability
+
+- Apply only relevant stages for each change.
+- UI design and design review are required for applicable UI changes.
+- Security review is required for security-sensitive changes.
+- Do not skip required stages without documenting the reason.
+
+## Observability
+
+Track model, agent role, execution time, token usage, estimated cost,
+retries and quality gate results for each run.
