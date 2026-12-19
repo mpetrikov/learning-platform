@@ -34,8 +34,10 @@
 
 ## Approval Gates
 
-- Significant requirements, UX and architecture changes require
-  human approval before implementation.
+- Requirements approval must complete before UX/UI design or architecture begins.
+- UX/UI design and architecture may proceed in parallel when both are ready and their artifact dependencies allow it.
+- Planning must wait for architecture approval and any applicable UX/UI approval. Significant requirements, UX, and architecture changes require human approval before implementation.
+- An agent stage starts in a later execution group than any approval gate it depends on.
 - Implementation cannot be considered complete until applicable
   quality gates have passed.
 - Releases require human approval.

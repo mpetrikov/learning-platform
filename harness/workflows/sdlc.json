@@ -1,0 +1,216 @@
+{
+  "external_artifacts": ["change-request", "source-baseline", "design-system", "test-environment"],
+  "stages": [
+    {
+      "id": "requirements",
+      "type": "agent",
+      "role": "product-analyst",
+      "applies_when_any": [],
+      "dependencies": [],
+      "required_artifacts": ["change-request"],
+      "outputs": ["proposal", "specifications", "acceptance-criteria"],
+      "modifies_source": false
+    },
+    {
+      "id": "requirements-approval",
+      "type": "approval",
+      "applies_when_any": [],
+      "dependencies": ["requirements"],
+      "required_artifacts": ["proposal", "specifications", "acceptance-criteria"],
+      "outputs": ["requirements-decision"],
+      "modifies_source": false
+    },
+    {
+      "id": "ux-ui-design",
+      "type": "agent",
+      "role": "ux-ui-designer",
+      "applies_when_any": ["ui-design"],
+      "dependencies": ["requirements", "requirements-approval"],
+      "required_artifacts": ["proposal", "specifications", "acceptance-criteria", "requirements-decision", "design-system"],
+      "outputs": ["ui-specification", "user-flows", "mockups"],
+      "modifies_source": false
+    },
+    {
+      "id": "ux-ui-approval",
+      "type": "approval",
+      "applies_when_any": ["ui-design"],
+      "dependencies": ["ux-ui-design"],
+      "required_artifacts": ["ui-specification", "user-flows", "mockups"],
+      "outputs": ["ux-decision"],
+      "modifies_source": false
+    },
+    {
+      "id": "architecture",
+      "type": "agent",
+      "role": "architect",
+      "applies_when_any": [],
+      "dependencies": ["requirements", "requirements-approval"],
+      "conditional_dependencies": {"ux-ui-design": ["ui-specification", "user-flows", "mockups"]},
+      "required_artifacts": ["specifications", "acceptance-criteria", "requirements-decision", "source-baseline"],
+      "outputs": ["technical-design", "api-contracts"],
+      "modifies_source": false
+    },
+    {
+      "id": "architecture-approval",
+      "type": "approval",
+      "applies_when_any": [],
+      "dependencies": ["architecture"],
+      "required_artifacts": ["technical-design", "api-contracts"],
+      "outputs": ["architecture-decision"],
+      "modifies_source": false
+    },
+    {
+      "id": "planning",
+      "type": "agent",
+      "role": "planner",
+      "applies_when_any": [],
+      "dependencies": ["requirements", "requirements-approval", "architecture", "architecture-approval"],
+      "conditional_dependencies": {
+        "ux-ui-design": ["ui-specification", "user-flows", "mockups"],
+        "ux-ui-approval": ["ux-decision"]
+      },
+      "required_artifacts": [
+        "proposal", "specifications", "acceptance-criteria", "technical-design", "api-contracts",
+        "requirements-decision", "architecture-decision"
+      ],
+      "outputs": ["implementation-tasks"],
+      "modifies_source": false
+    },
+    {
+      "id": "backend-implementation",
+      "type": "agent",
+      "role": "backend-developer",
+      "applies_when_any": ["backend"],
+      "dependencies": ["planning", "requirements", "requirements-approval", "architecture", "architecture-approval"],
+      "required_artifacts": [
+        "implementation-tasks", "specifications", "acceptance-criteria", "technical-design", "api-contracts",
+        "requirements-decision", "architecture-decision", "source-baseline"
+      ],
+      "outputs": ["backend-changes", "backend-unit-tests", "backend-check-results"],
+      "modifies_source": true
+    },
+    {
+      "id": "frontend-implementation",
+      "type": "agent",
+      "role": "frontend-developer",
+      "applies_when_any": ["frontend", "ui-design"],
+      "dependencies": ["planning", "requirements", "requirements-approval", "architecture", "architecture-approval"],
+      "conditional_dependencies": {
+        "ux-ui-design": ["ui-specification", "user-flows", "mockups", "design-system"],
+        "ux-ui-approval": ["ux-decision"]
+      },
+      "required_artifacts": [
+        "implementation-tasks", "specifications", "acceptance-criteria", "technical-design", "api-contracts",
+        "requirements-decision", "architecture-decision", "source-baseline"
+      ],
+      "outputs": ["frontend-changes", "frontend-unit-tests", "frontend-check-results"],
+      "modifies_source": true
+    },
+    {
+      "id": "integration",
+      "type": "deterministic_gate",
+      "applies_when_any": [],
+      "dependencies": ["planning"],
+      "conditional_dependencies": {
+        "backend-implementation": ["backend-changes", "backend-unit-tests", "backend-check-results"],
+        "frontend-implementation": ["frontend-changes", "frontend-unit-tests", "frontend-check-results"]
+      },
+      "required_artifacts": ["implementation-tasks", "source-baseline"],
+      "outputs": ["integrated-revision"],
+      "modifies_source": false
+    },
+    {
+      "id": "testing",
+      "type": "agent",
+      "role": "qa-engineer",
+      "applies_when_any": [],
+      "dependencies": ["integration", "requirements", "architecture", "planning"],
+      "conditional_dependencies": {"ux-ui-design": ["ui-specification", "user-flows", "mockups"]},
+      "required_artifacts": [
+        "integrated-revision", "specifications", "acceptance-criteria", "api-contracts",
+        "implementation-tasks", "test-environment"
+      ],
+      "outputs": ["test-results", "defect-reports"],
+      "modifies_source": false
+    },
+    {
+      "id": "code-review",
+      "type": "agent",
+      "role": "code-reviewer",
+      "applies_when_any": [],
+      "dependencies": ["integration", "requirements", "architecture"],
+      "conditional_dependencies": {
+        "backend-implementation": ["backend-check-results"],
+        "frontend-implementation": ["frontend-check-results"]
+      },
+      "required_artifacts": ["integrated-revision", "specifications", "acceptance-criteria", "technical-design", "api-contracts"],
+      "outputs": ["code-review-findings", "code-review-result"],
+      "modifies_source": false
+    },
+    {
+      "id": "design-review",
+      "type": "agent",
+      "role": "design-reviewer",
+      "applies_when_any": ["ui-design"],
+      "dependencies": ["integration", "requirements", "ux-ui-design", "ux-ui-approval"],
+      "required_artifacts": [
+        "integrated-revision", "specifications", "acceptance-criteria", "ui-specification", "user-flows",
+        "mockups", "design-system", "ux-decision"
+      ],
+      "outputs": ["design-review-findings", "design-review-result"],
+      "modifies_source": false
+    },
+    {
+      "id": "security-review",
+      "type": "agent",
+      "role": "security-reviewer",
+      "applies_when_any": ["security-sensitive"],
+      "dependencies": ["integration", "requirements", "architecture"],
+      "required_artifacts": ["integrated-revision", "specifications", "technical-design", "api-contracts"],
+      "outputs": ["security-review-findings", "security-review-result"],
+      "modifies_source": false
+    },
+    {
+      "id": "quality-gate",
+      "type": "deterministic_gate",
+      "applies_when_any": [],
+      "dependencies": ["integration", "testing", "code-review"],
+      "conditional_dependencies": {
+        "design-review": ["design-review-result"],
+        "security-review": ["security-review-result"]
+      },
+      "required_artifacts": ["integrated-revision", "test-results", "code-review-result"],
+      "outputs": ["quality-gate-evidence"],
+      "modifies_source": false
+    },
+    {
+      "id": "release",
+      "type": "agent",
+      "role": "release-engineer",
+      "applies_when_any": [],
+      "dependencies": [
+        "integration", "quality-gate", "requirements", "requirements-approval", "architecture-approval", "testing", "code-review"
+      ],
+      "conditional_dependencies": {
+        "ux-ui-approval": ["ux-decision"],
+        "design-review": ["design-review-findings"],
+        "security-review": ["security-review-findings"]
+      },
+      "required_artifacts": [
+        "integrated-revision", "quality-gate-evidence", "specifications", "acceptance-criteria",
+        "requirements-decision", "architecture-decision", "test-results", "code-review-findings"
+      ],
+      "outputs": ["verified-release-candidate", "release-notes", "rollout-and-rollback-instructions"],
+      "modifies_source": false
+    },
+    {
+      "id": "release-approval",
+      "type": "approval",
+      "applies_when_any": [],
+      "dependencies": ["release"],
+      "required_artifacts": ["verified-release-candidate", "release-notes"],
+      "outputs": ["release-decision"],
+      "modifies_source": false
+    }
+  ]
+}
