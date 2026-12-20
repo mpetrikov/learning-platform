@@ -16,10 +16,22 @@
 
 - [x] [Workflow planning engine](../openspec/specs/workflow-planning/spec.md). OpenCode and Herdr plans include stage dependencies, artifact handoffs, and approval gates.
 - [x] OpenCode execution adapter.
-- [ ] Herdr execution adapter.
+
+#### Minimal supervised OpenCode orchestration
+
 - [ ] Persistent execution state.
-- [ ] Runtime approval gates, retries, and feedback loops.
+- [ ] Sequential SDLC orchestrator.
+- [ ] Runtime approval gates.
+
+#### Follow-up work
+
+- [ ] Retries and feedback loops.
+
+#### Deferred work
+
 - [ ] Deferred execution hardening (M3). Add bounded subprocess output handling and resource limits before enabling unattended or concurrent agent execution.
+- [ ] [Herdr execution adapter](../openspec/changes/add-herdr-execution-adapter/proposal.md).
+- [ ] Parallel SDLC execution and Git worktree isolation.
 
 ## Remaining
 
