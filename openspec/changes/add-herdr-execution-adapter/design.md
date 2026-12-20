@@ -1,0 +1,32 @@
+# Design
+
+## Context
+
+[`harness/execution.py`](../../../harness/execution.py) defines the synchronous adapter protocol and the result statuses. [`harness/opencode.py`](../../../harness/opencode.py) already handles role eligibility, exact UTF-8 prompt delivery, model selection, and structured OpenCode results. Herdr planning is an execution-free preview. This proposal adds an explicit execution entry point under the same contract.
+
+The WSL installation reports Herdr 0.9.5. Its bundled schema lists workspace creation, pane process inspection, pane input, and pane closure. Herdr's `pane run` submits a command to a terminal and acknowledges dispatch. Its terminal reads expose rendered snapshots, which can mix worker output, shell output, and echoed input. The local inspection established the version and available operations. Implementation verification will exercise the command and response shapes in a disposable Herdr session with an offline worker. [Herdr v0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5) · [CLI reference](https://herdr.dev/tui/docs/cli-reference/) · [Socket API](https://herdr.dev/tui/docs/socket-api/)
+
+In a disposable Herdr 0.9.5 session, closing the sole pane removed its workspace. When a second tab existed, closing the original pane left the workspace and the second pane intact. The separate baseline workspace survived both operations.
+
+## Goals / Non-Goals
+
+Expose one synchronous Herdr attempt using the existing request and result types. Keep Herdr routing, pane ownership, and the worker handoff inside the adapter. Limit this increment to supervised execution on the same WSL host. The [roadmap](../../../harness/ROADMAP.md) tracks scheduling, persistent state, worktree isolation, and resource limits separately.
+
+## Decisions
+
+1. **Use an explicit local session and an owned pane.** Resolve the trusted `herdr` executable and use its CLI over the configured local session. Create a fresh workspace with the requested directory, a unique attempt label, and focus unchanged. Read its returned workspace and root pane IDs. Establish that the pane is ready for a trusted POSIX shell command using process information before sending input. Fail before dispatch if ownership or readiness is ambiguous. Always target the returned pane ID. The caller supplies the running local session and retains control of its settings and permissions.
+2. **Run the existing OpenCode adapter inside the pane.** Use `pane run` for one fixed worker launch command with shell-quoted trusted paths. Load the harness from its trusted installation regardless of the requested working directory. The worker reads the request from a private local file, calls the OpenCode adapter with its original role, prompt, directory, and model override, and writes the structured result. Preserve the existing OpenCode permission behavior. The worker inherits the trusted pane environment. The handoff carries no environment snapshot or credentials.
+3. **Use an attempt record as completion evidence.** Put the request and result in a uniquely created, owner-only temporary directory outside the repository. Include an attempt identifier and handoff format version. Publish the result atomically so the caller never consumes a partial record. Bound the wait by the shared deadline. Verify the result schema and attempt identifier before returning a shared result. Use the worker's native metadata when supplied and keep Herdr IDs available only for diagnostics and cleanup.
+4. **Apply the caller's deadline in both processes.** Validate the same timeout range as the qualified worker, greater than zero and at most 86,400 seconds. Start one local monotonic deadline before validation and pass the absolute deadline in the handoff. The worker computes the remaining budget before launching OpenCode. The caller checks the deadline after Herdr invocations and result receipt, preserves evidence from a late result, and reports elapsed time including cleanup. Classify a known pre-dispatch failure as `LAUNCH_FAILURE`, an ambiguous delivery failure as `EXECUTION_FAILURE` with uncertainty, and a malformed or mismatched result as `INVALID_RESPONSE`. Preserve any timely worker result for final classification after cleanup.
+5. **Verify cleanup of attempt-owned resources.** Close the owned pane by its recorded ID and query the configured session for both the pane and workspace IDs, including when the pane has already closed. Confirm the private handoff has been removed. If the workspace remains, recheck ownership and contents, and close only that workspace when all remaining resources are attributable to the attempt. Query its state again to confirm removal. Leave a workspace with user-added tabs or uncertain ownership alone. Keep these checks within the bounded cleanup allowance, including after the execution deadline.
+6. **Classify the final result after cleanup.** Return `SUCCESS` only when the worker has succeeded within the execution deadline and cleanup is confirmed. Map an otherwise successful attempt with unconfirmed cleanup to `EXECUTION_FAILURE`, preserving the worker's response text, diagnostics, exit code, and metadata. Append an actionable cleanup diagnostic to that result or any existing non-success outcome. Leave the status of existing failures and timeouts intact. The adapter makes one dispatch attempt. Cleanup verification concerns local resources. Descendants and remote work can still continue.
+
+## Risks / Trade-offs
+
+- A Herdr workspace still uses the requested checkout. A caller must supervise one attempt at a time. Automatic or concurrent use requires [the roadmap's deferred output and resource limits](../../../harness/ROADMAP.md) and isolated worktrees where source changes can overlap.
+- The Herdr shell and worker run with the user's privileges and may load configuration or plugins. Use trusted executables, session configuration, environment, and workspace. Keep prompts and responses out of pane commands and routine logs.
+- A CLI timeout can occur after the server accepted an operation. Unknown resource ownership prevents targeted cleanup. Surface the uncertainty so the operator can inspect the configured session and avoid a duplicate attempt.
+
+## Migration Plan
+
+Existing callers can continue using direct OpenCode execution. To use Herdr, callers select the new adapter with an explicitly configured local session and pass the same request. Keep existing planner commands and role configuration in place.
