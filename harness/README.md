@@ -20,6 +20,98 @@ Both modes show the ordered stages, execution groups, skipped stages with reason
 
 The command produces a plan only. It performs no agent or model calls, integration, tests, reviews, releases, or approval decisions.
 
+## Run one prompt from Python
+
+From the repository root, with OpenCode 1.19.6 installed and its provider
+configured, run a single prompt using the standalone adapter:
+
+```python
+from pathlib import Path
+
+from harness.execution import ExecutionRequest, ExecutionStatus
+from harness.opencode import OpenCodeAdapter
+
+request = ExecutionRequest(
+    role="architect",
+    prompt="Summarize the architecture described in harness/README.md.",
+    cwd=Path.cwd(),
+    timeout_seconds=60,
+    model=None,  # Use the configured default, or supply "provider/model".
+)
+result = OpenCodeAdapter().execute(request)
+print(f"{result.status.value} in {result.duration_seconds:.2f}s")
+if result.session_id is not None:
+    print(f"Session: {result.session_id}")
+if result.text:
+    print(result.text)
+if result.status is not ExecutionStatus.SUCCESS:
+    print(result.diagnostics)
+```
+
+The adapter resolves `opencode` from `PATH` by default; pass an explicit path
+as `OpenCodeAdapter(executable=Path("/path/to/opencode"))` when needed. Use the
+qualified version and launcher behavior described below. Role preflight and
+execution use the same workspace, executable, and environment (including
+configuration overrides). Keep those configuration sources stable during the
+request. The adapter uses OpenCode's normal non-interactive permission behavior.
+
+Use the adapter only with a trusted executable, workspace configuration,
+and inherited environment. OpenCode runs with the caller's privileges and
+may load workspace plugins. Untrusted repositories require a separate sandbox.
+
+In 1.19.6, `session_id` is available when the emitted records agree on one
+session. `actual_model`, `token_usage`, and `cost` are `None`. The request's
+`model` selects an override; it does not identify what actually ran. Per-step
+counters are not complete attempt totals, and the cost number is not a
+currency-qualified billing amount. The shared result keeps these fields for
+backends with sufficient evidence; additional OpenCode metadata sources are
+deferred to the observability milestone.
+
+The OpenCode adapter accepts timeouts greater than zero and up to 86,400 seconds
+(24 hours). One monotonic deadline covers both CLI commands. A result received
+at or after the deadline is a timeout even if the process exited successfully.
+Temporary files preserve captured stdout and stderr, including when both
+streams close before the child exits. On timeout the adapter kills and reaps
+the direct child if it is active. Cleanup can extend the reported duration
+beyond the budget.
+
+Launch failures identify a process that could not be started. After execution
+starts, a failure can leave prompt delivery and side effects uncertain.
+Descendants or remote work may continue after a timeout. The adapter leaves
+retry decisions to the caller, who needs to account for any side effects.
+
+Captured output can consume unbounded temporary storage and memory. Bounded
+output capture and resource limits are required before unattended or concurrent
+agent execution.
+
+## OpenCode CLI qualification
+
+The offline probes used OpenCode **1.19.6**. Python found `opencode` in the
+nvm Node 24.24.0 `bin` directory; its resolved target was the npm package's
+`opencode-ai/bin/opencode.exe`, a Linux ELF executable despite the suffix.
+From the repository root, using the same executable and environment with `PWD`
+removed and neither probe using `--pure`, `agent list` reported `architect (all)`.
+`run --help` listed `--agent`, `--format`, and `--model`. With empty piped stdin,
+`run --agent architect --format json` exited 1 with `You must provide a message
+or a command`. No prompt was submitted.
+
+The v1.19.6 [list](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/agent.ts)
+and [local run](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/run.ts)
+commands use the same [project instance loader](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/effect-cmd.ts)
+at `process.cwd()` (local `run` without `--dir` or `--attach`) and the same
+[configuration-backed agent service](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/agent/agent.ts).
+The empty-input probe verifies the stdin path; configuration parity follows
+from the source. The JSON Lines stream identifies the attempt's session via
+`sessionID`, but omits the assistant message records that identify the actual
+model. `step_finish` records carry per-step tokens and a cost number, not
+attempt totals or a currency. The [usage calculation](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/session.ts#L340)
+can substitute zero for missing counts and can express Copilot cost in a
+different unit, so those fields alone do not establish complete usage or a
+monetary total.
+
+Recognized event payloads are checked against the [OpenCode 1.19.6 SDK types](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/sdk/js/src/v2/gen/types.gen.ts#L366-L555).
+Malformed recognized events cannot contribute response text or session metadata.
+
 ## Workflow definition
 
 [`workflows/sdlc.json`](workflows/sdlc.json) defines the DAG, using role identifiers from [`roles/`](roles/). Stage order in the definition breaks ties between ready stages.
