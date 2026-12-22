@@ -42,9 +42,9 @@ print(run.id, store.inspect(run.id).stages)
 
 The store saves runs in `.harness/runs.sqlite3`. Keep `.harness/` ignored in each target project and restrict access to the owner. A shared project lock covers mutations across run IDs. Inspection reads committed state without taking that lock. The store preserves the plan and mapping for later execution.
 
-An `in_progress` stage has no recorded outcome. If the original process ended, this state blocks new attempts in every run for the same project. Check that the previous work has stopped before calling `resolve_interrupted`. Supply the run, stage, and attempt IDs, the operator name, and `prior_work_stopped=True`. Pass verified output evidence to record completion, or pass `stop_run=True` to end the run. Neither inspection nor resolution dispatches work.
+An `in_progress` stage has no final outcome. If the original process ended, this state blocks new attempts in every run for the same project. Check that the previous work has stopped before calling `resolve_interrupted`. Supply the run, stage, and attempt IDs, the operator name, and `prior_work_stopped=True`. To complete the attempt, pass `evidence={"artifacts": ...}` with verified evidence for all its declared outputs. The store compares the evidence with current files or revisions and rechecks the saved inputs. For a deterministic gate, inspect the saved `gate_pass` and use its `artifacts` as the recovery evidence. If no trusted pass was saved, pass `stop_run=True` to end the run. Neither inspection nor resolution dispatches work.
 
-The store reports unreadable, corrupt, or unsupported state with the database path. Keep the database and any sidecar files together for recovery. Use a verified backup or a compatible version to recover state before proceeding.
+The store reports unreadable, corrupt, or unsupported state with the database path. Keep the database and any sidecar files together for recovery. The runner uses state format 2. Use a version 1 build to inspect or resolve older runs before starting a new run with format 2.
 
 ## Advance a supervised OpenCode run
 

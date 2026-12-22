@@ -9,7 +9,7 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 
-from .artifacts import ArtifactBinding, ArtifactError, ArtifactEvidence, GitRevisions, capture_files
+from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions
 from .execution import ExecutionAdapter, ExecutionRequest, ExecutionStatus
 from .run_state import (
     InterruptedAttemptError,
@@ -21,6 +21,7 @@ from .run_state import (
     RunStore,
     StageStatus,
 )
+from .stage_evidence import artifact_binding, capture_outputs, resolve_inputs
 
 
 class AdvanceStatus(StrEnum):
@@ -101,7 +102,7 @@ class SequentialOrchestrator:
 
     def _advance(self, execution: RunExecution, timeout: float) -> AdvanceResult:
         run = execution.snapshot
-        stage = next((item for item in run.plan if run.stages[item.id].status is not StageStatus.SUCCEEDED), None)
+        stage = run.next_stage()
         git = GitRevisions(run.project_root)
         try:
             _verify_approvals(run, stage, git)
@@ -116,11 +117,6 @@ class SequentialOrchestrator:
             reason = record.evidence.get("diagnostics", "")
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, record.attempt_id,
                                  f"Previous attempt is {record.status}. {reason}".rstrip())
-        missing = [dep for dep in stage.dependencies if run.stages[dep].status is not StageStatus.SUCCEEDED]
-        if missing:
-            return AdvanceResult(
-                AdvanceStatus.BLOCKED, stage.id, diagnostics=f"Unfinished dependencies: {', '.join(missing)}"
-            )
         handler = self.checks.get(stage.id) if stage.kind == "deterministic_gate" else None
         if stage.kind == "deterministic_gate" and handler is None:
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="No trusted check handler configured")
@@ -131,18 +127,18 @@ class SequentialOrchestrator:
                     AdvanceStatus.WAITING_APPROVAL, stage.id, diagnostics="Human approval is required",
                     approval=_review(run, stage, git),
                 )
-            inputs = _resolve_inputs(run, stage, git)
             paths = {}
             for name in stage.outputs:
-                binding = _binding(run, name)
+                binding = artifact_binding(run, name)
                 if handler is None and binding.kind == "revision":
                     raise ArtifactError(f"Artifact {name!r} requires revision evidence from a trusted check")
                 paths[name] = binding.resolve(run.project_root, name)
+            attempt_id = execution.start(stage.id)
         except ArtifactError as exc:
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics=str(exc))
 
-        attempt_id = execution.start(stage.id)
-        evidence: dict[str, object] = {"inputs": {key: asdict(value) for key, value in inputs.items()}}
+        inputs = execution.inputs
+        evidence: dict[str, object] = {}
         revisions: Mapping[str, str] = {}
         try:
             if handler is not None:
@@ -169,21 +165,21 @@ class SequentialOrchestrator:
             # The state remains in progress because external side effects are unknown.
             return AdvanceResult(AdvanceStatus.INTERRUPTED, stage.id, attempt_id, f"Attempt outcome is unknown: {exc}")
 
-        if status is AdvanceStatus.COMPLETED:
-            try:
-                _verify_review_revision(run, inputs, git)
-                evidence["artifacts"] = _capture_outputs(run, stage, revisions, git)
-            except ArtifactError as exc:
-                status = AdvanceStatus.BLOCKED
-                diagnostics = "\n".join(filter(None, (diagnostics, str(exc))))
-
         evidence["diagnostics"] = diagnostics
         persisted = {
             AdvanceStatus.COMPLETED: StageStatus.SUCCEEDED,
             AdvanceStatus.TIMED_OUT: StageStatus.TIMED_OUT,
         }.get(status, StageStatus.FAILED)
         try:
-            execution.finish(persisted, evidence)
+            try:
+                if status is AdvanceStatus.COMPLETED and handler is not None:
+                    execution._record_gate_pass(revisions)
+                execution.finish(persisted, evidence)
+            except ArtifactError as exc:
+                status = AdvanceStatus.BLOCKED
+                diagnostics = "\n".join(filter(None, (diagnostics, str(exc))))
+                evidence["diagnostics"] = diagnostics
+                execution.finish(StageStatus.FAILED, evidence)
         except RunStateError as exc:
             return AdvanceResult(
                 AdvanceStatus.INTERRUPTED, stage.id, attempt_id, f"Cannot confirm the saved attempt outcome: {exc}"
@@ -206,14 +202,7 @@ def decide_approval(
         review = _review(run, stage, git)
         if review_id != review.review_id:
             raise RunStateError(f"Approval {stage_id!r} review has changed. Inspect and review it again")
-        previous = run.stages[stage_id].evidence.get("approval")
-        if approved and previous is not None and previous["review_id"] != review_id:
-            affected = {stage.id}
-            for later in run.plan:
-                if affected.intersection(later.dependencies):
-                    affected.add(later.id)
-                    if run.stages[later.id].status is not StageStatus.PENDING:
-                        raise RunStateError(f"Approval {stage_id!r} affects completed work. Create a new run")
+        execution.require_approval(stage_id, approved=approved)
 
         # POSIX project locking already limits decisions to local POSIX users.
         from pwd import getpwuid
@@ -244,7 +233,7 @@ def _reviewable_gate(run: RunSnapshot, stage_id: str) -> tuple[PlannedStage, Git
 
 
 def _review(run: RunSnapshot, stage: PlannedStage, git: GitRevisions) -> ApprovalReview:
-    inputs = _resolve_inputs(run, stage, git)
+    inputs = resolve_inputs(run, stage, git)
     content = {
         "run_id": run.id, "stage_id": stage.id, "inputs": {key: asdict(value) for key, value in inputs.items()},
     }
@@ -268,7 +257,7 @@ def _verify_approvals(run: RunSnapshot, stage: PlannedStage | None, git: GitRevi
                 key: asdict(value) for key, value in review.inputs.items()
             }:
                 raise ArtifactError("reviewed evidence has changed")
-            if saved["artifacts"] != _capture_outputs(run, gate, {}, git):
+            if saved["artifacts"] != capture_outputs(run, gate, {}, git):
                 raise ArtifactError("the decision artifact has changed")
         except ArtifactError as exc:
             raise ArtifactError(f"Approval {gate.id!r} is stale: {exc}") from exc
@@ -282,7 +271,7 @@ def _publish_approval(
                + "\n").encode()
     paths = []
     for name in stage.outputs:
-        binding = _binding(run, name)
+        binding = artifact_binding(run, name)
         if binding.kind != "files":
             raise ArtifactError(f"Approval output {name!r} requires a file binding")
         paths.extend(binding.resolve(run.project_root, name))
@@ -300,80 +289,7 @@ def _publish_approval(
                         raise ArtifactError(f"Approval receipt {path} already contains different content")
         except OSError as exc:
             raise ArtifactError(f"Cannot write approval receipt {path}: {exc}") from exc
-    return _capture_outputs(run, stage, {}, git)
-
-
-def _binding(run: RunSnapshot, artifact: str) -> ArtifactBinding:
-    return ArtifactBinding.parse(artifact, run.artifact_mapping.get(artifact))
-
-
-def _producer(run: RunSnapshot, artifact: str) -> str | None:
-    return next((stage.id for stage in run.plan if artifact in stage.outputs), None)
-
-
-def _input_evidence(run: RunSnapshot, artifact: str) -> dict | None:
-    producer = _producer(run, artifact)
-    if producer is not None:
-        record = run.stages[producer]
-        artifacts = record.evidence.get("artifacts")
-        if record.status is StageStatus.SUCCEEDED and isinstance(artifacts, dict):
-            item = artifacts.get(artifact)
-            if isinstance(item, dict):
-                return item
-        raise ArtifactError(f"Artifact {artifact!r} lacks output evidence from stage {producer!r}")
-    for stage in run.plan:
-        if stage.kind == "approval":
-            continue
-        record = run.stages[stage.id]
-        inputs = record.evidence.get("inputs")
-        if record.status is StageStatus.SUCCEEDED and isinstance(inputs, dict) and artifact in inputs:
-            item = inputs[artifact]
-            if not isinstance(item, dict):
-                raise ArtifactError(f"Artifact {artifact!r} has invalid saved input evidence")
-            return item
-    return None
-
-
-def _resolve_inputs(run: RunSnapshot, stage: PlannedStage, git: GitRevisions) -> dict[str, ArtifactEvidence]:
-    inputs = {}
-    for name in stage.required_artifacts:
-        binding = _binding(run, name)
-        saved = _input_evidence(run, name)
-        if binding.kind == "files":
-            current = capture_files(run.project_root, name, binding.resolve(run.project_root, name))
-        else:
-            revision = git.head() if saved is None else saved.get("revision")
-            if not isinstance(revision, str):
-                raise ArtifactError(f"Artifact {name!r} lacks a recorded Git commit ID")
-            current = ArtifactEvidence("revision", revision=git.verify(revision))
-        if saved is not None and saved != asdict(current):
-            raise ArtifactError(f"Artifact {name!r} differs from its saved evidence")
-        inputs[name] = current
-    _verify_review_revision(run, inputs, git)
-    return inputs
-
-
-def _verify_review_revision(run: RunSnapshot, inputs: Mapping[str, ArtifactEvidence], git: GitRevisions) -> None:
-    for name, item in inputs.items():
-        if item.kind == "revision" and _producer(run, name) is not None and git.head(clean=True) != item.revision:
-            raise ArtifactError(f"Artifact {name!r} does not match the checked-out revision")
-
-
-def _capture_outputs(
-    run: RunSnapshot, stage: PlannedStage, revisions: Mapping[str, str], git: GitRevisions,
-) -> dict[str, dict]:
-    outputs = {}
-    for name in stage.outputs:
-        binding = _binding(run, name)
-        if binding.kind == "files":
-            item = capture_files(run.project_root, name, binding.resolve(run.project_root, name))
-        else:
-            revision = revisions.get(name)
-            if not isinstance(revision, str):
-                raise ArtifactError(f"Artifact {name!r} lacks revision evidence from a trusted check")
-            item = ArtifactEvidence("revision", revision=git.verify(revision))
-        outputs[name] = asdict(item)
-    return outputs
+    return capture_outputs(run, stage, {}, git)
 
 
 def _prompt(

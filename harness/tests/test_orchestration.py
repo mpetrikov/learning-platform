@@ -7,15 +7,16 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
+from dataclasses import asdict
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
-from harness.artifacts import ArtifactEvidence
+from harness.artifacts import ArtifactEvidence, capture_files
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, CheckContext, CheckResult, SequentialOrchestrator
 from harness.planning import Plan
-from harness.run_state import RunStore, StageStatus
+from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import Stage
 
 
@@ -102,6 +103,122 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(self.store.inspect(first.id).stages["first"].status, StageStatus.IN_PROGRESS)
         self.assertIs(runner.advance(second.id).status, AdvanceStatus.INTERRUPTED)
         self.adapter.execute.assert_called_once()
+
+    def test_recovery_revalidates_checkpoint_inputs_and_mapped_outputs_without_replay(self):
+        request = self.root / "request.md"
+        request.write_text("Original", encoding="utf-8")
+        output = self.root / "draft.md"
+        run = self.create(
+            stage("first", inputs=("request",), outputs=("draft",)), stage("next", dependencies=("first",)),
+            mapping={"request": files(request.name), "draft": files(output.name)},
+        )
+        other = self.create(stage("another"))
+
+        def interrupt(_):
+            output.write_text("Draft", encoding="utf-8")
+            raise RuntimeError("fixture interruption")
+
+        self.adapter.execute.side_effect = interrupt
+        result = SequentialOrchestrator(self.store, self.adapter).advance(run.id)
+        self.assertIs(result.status, AdvanceStatus.INTERRUPTED)
+        store = RunStore(self.root)
+        runner = SequentialOrchestrator(store, self.adapter)
+        interrupted = store.inspect(run.id).stages["first"]
+        self.assertIn("request", interrupted.evidence["inputs"])
+        draft = asdict(capture_files(self.root, "draft", (output,)))
+        valid = {"artifacts": {"draft": draft}}
+
+        def recover(evidence):
+            return store.resolve_interrupted(run.id, "first", attempt_id=interrupted.attempt_id,
+                                             operator="operator", prior_work_stopped=True, evidence=evidence)
+
+        def assert_blocked(evidence):
+            with self.assertRaises(RunStateError):
+                recover(evidence)
+            self.assertEqual(store.inspect(run.id).stages["first"], interrupted)
+            self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+            self.assertIs(runner.advance(other.id).status, AdvanceStatus.INTERRUPTED)
+            self.adapter.execute.assert_called_once()
+
+        for bad in ({"comment": "OK"}, {"artifacts": {}}, {"artifacts": {"draft": []}},
+                    {"artifacts": {"draft": {**draft, "files": {"elsewhere.md": next(iter(draft["files"].values()))}}}}):
+            with self.subTest(evidence=bad):
+                assert_blocked(bad)
+        request.write_text("Edited", encoding="utf-8")
+        assert_blocked(valid)
+        request.write_text("Original", encoding="utf-8")
+        output.unlink()
+        assert_blocked(valid)
+        output.write_text("Different draft", encoding="utf-8")
+        assert_blocked(valid)
+        output.write_text("Draft", encoding="utf-8")
+        recovered = recover(valid).stages["first"]
+        self.assertIs(recovered.status, StageStatus.SUCCEEDED)
+        self.assertEqual(recovered.attempt_id, interrupted.attempt_id)
+        self.adapter.execute.assert_called_once()
+        self.adapter.execute.side_effect = None
+        self.assertEqual(runner.advance(run.id).stage_id, "next")
+
+    def test_recovery_requires_a_saved_trusted_gate_pass_and_rechecks_its_artifacts(self):
+        check = stage("gate", "deterministic_gate", outputs=("report",))
+        following = stage("next", dependencies=("gate",))
+        output = self.root / "report.json"
+        first = self.create(check, following, mapping={"report": files(output.name)})
+        second = self.create(check, following, mapping={"report": files(output.name)})
+
+        def report(_):
+            output.write_text('{"passed": true}', encoding="utf-8")
+            return {"artifacts": {"report": asdict(capture_files(self.root, "report", (output,)))}}
+
+        with self.store.execution(first.id) as execution:
+            first_id = execution.start("gate")
+        with self.assertRaisesRegex(RunStateError, "No trusted passing result"):
+            self.store.resolve_interrupted(first.id, "gate", attempt_id=first_id, operator="operator",
+                                           prior_work_stopped=True, evidence=report(None))
+        self.assertIs(self.store.inspect(first.id).stages["gate"].status, StageStatus.IN_PROGRESS)
+        self.store.resolve_interrupted(first.id, "gate", attempt_id=first_id, operator="operator",
+                                       prior_work_stopped=True, stop_run=True)
+
+        def trusted_check(context):
+            report(context)
+            return CheckResult(True)
+
+        handler = Mock(side_effect=trusted_check)
+        runner = SequentialOrchestrator(self.store, self.adapter, checks={"gate": handler})
+        with patch.object(RunExecution, "finish", side_effect=RunStateError("outcome commit interrupted")):
+            result = runner.advance(second.id)
+        self.assertIs(result.status, AdvanceStatus.INTERRUPTED)
+        store = RunStore(self.root)
+        attempt = store.inspect(second.id).stages["gate"]
+        self.assertEqual(attempt.evidence["gate_pass"]["attempt_id"], attempt.attempt_id)
+        valid = {"artifacts": attempt.evidence["gate_pass"]["artifacts"]}
+        output.write_text('{"passed": false}', encoding="utf-8")
+        with self.assertRaisesRegex(RunStateError, "Output evidence differs"):
+            store.resolve_interrupted(second.id, "gate", attempt_id=attempt.attempt_id, operator="operator",
+                                      prior_work_stopped=True, evidence=valid)
+        self.assertIs(store.inspect(second.id).stages["gate"].status, StageStatus.IN_PROGRESS)
+        output.write_text('{"passed": true}', encoding="utf-8")
+        recovered = store.resolve_interrupted(second.id, "gate", attempt_id=attempt.attempt_id, operator="operator",
+                                              prior_work_stopped=True, evidence=valid)
+        self.assertIs(recovered.stages["gate"].status, StageStatus.SUCCEEDED)
+        self.assertEqual(recovered.stages["gate"].attempt_id, attempt.attempt_id)
+        handler.assert_called_once()
+        self.adapter.execute.assert_not_called()
+
+    def test_normal_completion_refuses_changed_attempt_inputs(self):
+        source = self.root / "input.md"
+        source.write_text("Original", encoding="utf-8")
+        run = self.create(stage("first", inputs=("source",)), mapping={"source": files(source.name)})
+
+        def change_input(_):
+            source.write_text("Edited", encoding="utf-8")
+            return ExecutionResult(ExecutionStatus.SUCCESS, .1)
+
+        self.adapter.execute.side_effect = change_input
+        result = SequentialOrchestrator(self.store, self.adapter).advance(run.id)
+        self.assertIs(result.status, AdvanceStatus.BLOCKED)
+        self.assertIn("changed after the attempt started", result.diagnostics)
+        self.assertIs(self.store.inspect(run.id).stages["first"].status, StageStatus.FAILED)
 
     def test_outcome_commit_failure_leaves_attempt_interrupted(self):
         run = self.create(stage("first"))

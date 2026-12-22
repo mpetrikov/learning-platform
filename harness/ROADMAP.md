@@ -22,6 +22,7 @@
 - [x] Persistent execution state.
 - [x] Sequential SDLC orchestrator. Each explicit advance runs at most one stage and verifies original artifact evidence before continuing.
 - [x] Runtime approval gates. Operators review original evidence and record a decision before dependent stages can run.
+- [x] [Recovery and state consistency](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#4-recovery--state-consistency). SQLite format 2 validates stage history and verifies interrupted attempts before recording completion.
 
 #### Follow-up work
 

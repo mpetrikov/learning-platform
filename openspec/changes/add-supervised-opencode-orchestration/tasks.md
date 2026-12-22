@@ -25,8 +25,8 @@ Stages 4–7 need approval before implementation. The [Astra report](review-astr
 
 ## 4. Recovery & State Consistency
 
-- [ ] 4.1 **H1** — Validate recovery against the saved attempt, input snapshot, artifact bindings, and required output evidence. Reuse normal completion checks. Verify a trusted pass when recovering a deterministic gate. Test comment-only, missing, malformed, stale, and mismatched evidence. Assert that invalid evidence keeps every run for the project blocked and that valid recovery keeps the original attempt ID without replay.
-- [ ] 4.2 **M3** — Enforce saved plan order, dependencies, stage status, and attempt and decision history at the store boundary and on reopen. Introduce state format version 2 with clear diagnostics for older state. Test early starts, execution after a terminal outcome, contradictory saved history, valid restart, and unchanged version 1 files after rejection.
+- [x] 4.1 **H1** — Validate recovery against the saved attempt, input snapshot, artifact bindings, and required output evidence. Reuse normal completion checks. Verify a trusted pass when recovering a deterministic gate. Test comment-only, missing, malformed, stale, and mismatched evidence. Assert that invalid evidence keeps every run for the project blocked and that valid recovery keeps the original attempt ID without replay.
+- [x] 4.2 **M3** — Enforce saved plan order, dependencies, stage status, and attempt and decision history at the store boundary and on reopen. Introduce state format version 2 with clear diagnostics for older state. Test early starts, execution after a terminal outcome, contradictory saved history, valid restart, and unchanged version 1 files after rejection.
 
 ## 5. Artifact Provenance & Deterministic Gates
 

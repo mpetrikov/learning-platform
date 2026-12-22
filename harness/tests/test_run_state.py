@@ -7,9 +7,11 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from pathlib import Path
 
-from harness.planning import build_plan
+from harness.artifacts import capture_files
+from harness.planning import Plan, build_plan
 from harness.run_state import (
     SCHEMA_VERSION,
     InterruptedAttemptError,
@@ -18,7 +20,7 @@ from harness.run_state import (
     RunStore,
     StageStatus,
 )
-from harness.workflow import load_workflow
+from harness.workflow import Stage, load_workflow
 
 
 _CHILD = """
@@ -33,7 +35,7 @@ with RunStore(Path(sys.argv[1])).execution(sys.argv[2]) as execution:
         os._exit(0)
     print(attempt_id, flush=True)
     sys.stdin.readline()
-    execution.finish(StageStatus.SUCCEEDED, {"proposal": "proposal.md"})
+    execution.finish(StageStatus.SUCCEEDED, {})
     print("committed", flush=True)
     sys.stdin.readline()
 """
@@ -49,9 +51,21 @@ class RunStateTests(unittest.TestCase):
         self.plan = build_plan(load_workflow(), "opencode", {"ui-design"})
 
     def create(self, store=None):
-        return (store or self.store).create(
+        store = store or self.store
+        project = store.project_root
+        (project / "docs").mkdir(exist_ok=True)
+        (project / "request.md").write_text("Request", encoding="utf-8")
+        (project / "docs/proposal.md").write_text("Proposal", encoding="utf-8")
+        (project / "docs/spec.md").write_text("Specification", encoding="utf-8")
+        (project / "docs/criteria.md").write_text("Criteria", encoding="utf-8")
+        return store.create(
             self.plan,
-            artifact_mapping={"proposal": {"kind": "files", "paths": ["docs/proposal.md"]}},
+            artifact_mapping={
+                "change-request": {"kind": "files", "paths": ["request.md"]},
+                "proposal": {"kind": "files", "paths": ["docs/proposal.md"]},
+                "specifications": {"kind": "files", "paths": ["docs/spec.md"]},
+                "acceptance-criteria": {"kind": "files", "paths": ["docs/criteria.md"]},
+            },
             change_refs=("openspec/changes/example",),
         )
 
@@ -111,6 +125,32 @@ class RunStateTests(unittest.TestCase):
                     self.create()
                 self.assertEqual(self.store.database_path.read_bytes(), before)
 
+    def test_legacy_v1_database_and_journal_are_preserved(self):
+        root = self.store.database_path.parent
+        root.mkdir(mode=0o700)
+        database = self.store.database_path
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("CREATE TABLE stages (stage_id TEXT, attempt_id TEXT, evidence TEXT)")
+            db.execute("PRAGMA user_version = 1")
+        database.chmod(0o600)
+        lock = root / "project.lock"
+        lock.touch(mode=0o600)
+        before = {path.name: path.read_bytes() for path in root.iterdir()}
+        with self.assertRaisesRegex(RunStateError, "version 1; expected 2"):
+            self.store.inspect("legacy")
+        with self.assertRaisesRegex(RunStateError, "version 1; expected 2"):
+            with self.store.execution("legacy"):
+                self.fail("legacy state opened for dispatch")
+        with self.assertRaisesRegex(RunStateError, "version 1; expected 2"):
+            self.store.create(self.plan, artifact_mapping={})
+        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+        journal = database.with_name("runs.sqlite3-journal")
+        journal.write_bytes(b"preserve legacy journal")
+        before[journal.name] = journal.read_bytes()
+        with self.assertRaisesRegex(RunStateError, "Cannot use state database"):
+            self.store.create(self.plan, artifact_mapping={})
+        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+
     def test_corrupt_database_and_corrupt_records_block_mutations(self):
         run = self.create()
         with closing(sqlite3.connect(self.store.database_path)) as db, db:
@@ -135,6 +175,57 @@ class RunStateTests(unittest.TestCase):
         with self.assertRaisesRegex(RunStateError, "invalid run state schema"):
             self.store.inspect(run.id)
         self.assertEqual(self.store.database_path.read_bytes(), before)
+
+    def test_store_rejects_early_starts_and_approval_after_terminal_outcome(self):
+        run = self.create()
+        with self.store.execution(run.id) as execution:
+            with self.assertRaisesRegex(RunStateError, "next in run"):
+                execution.start("architecture")
+            with self.assertRaisesRegex(RunStateError, "next in run"):
+                execution.record_approval("requirements-approval", approved=True, operator="reviewer",
+                                          review_id="test", inputs={}, artifacts={})
+        self.assertEqual(self.store.inspect(run.id), run)
+        with self.store.execution(run.id) as execution:
+            execution.start("requirements")
+            execution.finish(StageStatus.TIMED_OUT, {})
+        restarted = RunStore(self.root)
+        terminal = restarted.inspect(run.id)
+        with restarted.execution(run.id) as execution:
+            for stage_id in ("requirements", "architecture"):
+                with self.assertRaisesRegex(RunStateError, "next in run"):
+                    execution.start(stage_id)
+            with self.assertRaisesRegex(RunStateError, "next in run"):
+                execution.record_approval("requirements-approval", approved=True, operator="reviewer",
+                                          review_id="test", inputs={}, artifacts={})
+        self.assertEqual(restarted.inspect(run.id), terminal)
+
+    def test_reopen_rejects_contradictory_history_without_writing_state(self):
+        first = Stage("first", "agent", "architect", (), (), {}, (), (), False)
+        later = Stage("later", "agent", "architect", (), ("first",), {}, (), (), False)
+        run = self.store.create(Plan(((first,), (later,)), ()), artifact_mapping={})
+        with closing(sqlite3.connect(self.store.database_path)) as db, db:
+            db.execute(
+                """UPDATE stages SET status = 'succeeded', attempt_id = 'later-attempt', started_order = 2,
+                   evidence = '{"inputs": {}, "artifacts": {}}' WHERE stage_id = 'later'"""
+            )
+        before = self.store.database_path.read_bytes()
+        for first_status in (StageStatus.PENDING, StageStatus.FAILED, StageStatus.TIMED_OUT):
+            with self.subTest(first_status=first_status):
+                if first_status is not StageStatus.PENDING:
+                    with closing(sqlite3.connect(self.store.database_path)) as db, db:
+                        db.execute(
+                            """UPDATE stages SET status = ?, attempt_id = 'first-attempt', started_order = 1,
+                               evidence = '{"inputs": {}}' WHERE stage_id = 'first'""",
+                            (first_status,),
+                        )
+                    before = self.store.database_path.read_bytes()
+                restarted = RunStore(self.root)
+                with self.assertRaisesRegex(RunStateError, "invalid execution order.*later"):
+                    restarted.inspect(run.id)
+                with self.assertRaisesRegex(RunStateError, "invalid execution order.*later"):
+                    with restarted.execution(run.id):
+                        self.fail("contradictory state reached execution")
+                self.assertEqual(self.store.database_path.read_bytes(), before)
 
     def other_store(self):
         root = self.root.with_name("other-project")
@@ -177,7 +268,7 @@ class RunStateTests(unittest.TestCase):
                     self.fail("second run acquired the same project lock")
             with other.execution(isolated.id) as execution:
                 execution.start("requirements")
-                execution.finish(StageStatus.SUCCEEDED, {"proposal": "another.md"})
+                execution.finish(StageStatus.SUCCEEDED, {})
             process.stdin.write("\n")
             process.stdin.flush()
             self.assertEqual(self.receive(process), "committed")
@@ -189,7 +280,7 @@ class RunStateTests(unittest.TestCase):
             self.assertEqual(process.wait(timeout=5), 0)
         with alias_store.execution(second.id) as execution:
             execution.start("requirements")
-            execution.finish(StageStatus.SUCCEEDED, {"proposal": "second.md"})
+            execution.finish(StageStatus.SUCCEEDED, {})
 
     def test_crash_releases_lock_but_blocks_every_run_until_resolution(self):
         first, second = self.create(), self.create()
@@ -211,13 +302,18 @@ class RunStateTests(unittest.TestCase):
                 first.id, "requirements", attempt_id="wrong", operator="reviewer",
                 prior_work_stopped=True, evidence={"proposal": "proposal.md"},
             )
+        artifacts = {
+            name: asdict(capture_files(self.root, name, (self.root / first.artifact_mapping[name]["paths"][0],)))
+            for name in first.plan[0].outputs
+        }
         resolved = self.store.resolve_interrupted(
             first.id, "requirements", attempt_id=stage.attempt_id, operator="reviewer",
-            prior_work_stopped=True, evidence={"proposal": "proposal.md"},
+            prior_work_stopped=True, evidence={"artifacts": artifacts},
         ).stages["requirements"]
         self.assertIs(resolved.status, StageStatus.SUCCEEDED)
         self.assertEqual(resolved.attempt_id, stage.attempt_id)
-        self.assertEqual(resolved.evidence, {"proposal": "proposal.md"})
+        self.assertEqual(resolved.evidence["artifacts"], artifacts)
+        self.assertEqual(resolved.evidence["inputs"], stage.evidence["inputs"])
         self.assertEqual(resolved.resolution["operator"], "reviewer")
         with self.store.execution(first.id) as execution:
             with self.assertRaisesRegex(RunStateError, "not pending"):
@@ -248,7 +344,7 @@ class RunStateTests(unittest.TestCase):
                 execution.start("planning")
         stage = self.store.inspect(run.id).stages["requirements"]
         self.assertIs(stage.status, StageStatus.FAILED)
-        self.assertEqual(stage.evidence, {"diagnostic": "failed"})
+        self.assertEqual(stage.evidence["diagnostic"], "failed")
         with self.store.execution(run.id) as execution:
             with self.assertRaisesRegex(RunStateError, "not pending"):
                 execution.start("requirements")

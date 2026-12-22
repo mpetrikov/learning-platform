@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Iterator, Mapping, Sequence
@@ -10,16 +11,21 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from .artifacts import ArtifactError, GitRevisions
 from .planning import Plan
 from .workflow import STAGE_TYPES
+
+if TYPE_CHECKING:
+    from .artifacts import ArtifactEvidence
 
 if os.name == "posix":
     import fcntl
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _SCHEMA = {
     "project": """CREATE TABLE project (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -36,7 +42,8 @@ _SCHEMA = {
         run_id TEXT NOT NULL REFERENCES runs(id),
         stage_id TEXT NOT NULL,
         status TEXT NOT NULL,
-        attempt_id TEXT,
+        attempt_id TEXT UNIQUE,
+        started_order INTEGER,
         evidence TEXT NOT NULL DEFAULT '{}',
         resolution TEXT,
         PRIMARY KEY (run_id, stage_id)
@@ -83,6 +90,7 @@ class StageRecord:
     attempt_id: str | None
     evidence: dict[str, object]
     resolution: dict[str, object] | None = None
+    started_order: int | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +103,15 @@ class RunSnapshot:
     change_refs: tuple[str, ...]
     stages: dict[str, StageRecord]
     stopped: bool
+
+    def next_stage(self) -> PlannedStage | None:
+        return next((stage for stage in self.plan if self.stages[stage.id].status is not StageStatus.SUCCEEDED), None)
+
+    def require_next_stage(self, stage_id: str, status: StageStatus) -> PlannedStage:
+        stage = self.next_stage()
+        if stage is None or stage.id != stage_id or self.stages[stage_id].status is not status:
+            raise RunStateError(f"Stage {stage_id!r} is not {status} and next in run {self.id}")
+        return stage
 
 
 def _strings(value: object) -> tuple[str, ...]:
@@ -117,6 +134,58 @@ def _loads(value: str) -> object:
     decoded = json.loads(value)
     _dumps(decoded)  # Reject nonfinite numbers accepted by the standard decoder.
     return decoded
+
+
+def _validate_version(db: sqlite3.Connection) -> None:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        raise ValueError(f"unsupported schema version {version}; expected {SCHEMA_VERSION}")
+
+
+def _validate_artifact_records(value: object, names: tuple[str, ...]) -> dict[str, object]:
+    records = _object(value)
+    if records.keys() != set(names):
+        raise ValueError("Artifact evidence must match the stage's declared artifacts")
+    for name, raw in records.items():
+        artifact = _object(raw)
+        kind, files, revision = artifact.get("kind"), artifact.get("files"), artifact.get("revision")
+        if set(artifact) == {"kind", "files", "revision"}:
+            if kind == "revision" and files is None and isinstance(revision, str):
+                if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+                    continue
+            if kind == "files" and revision is None and isinstance(files, dict) and files:
+                if all(
+                    isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
+                    and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for path, digest in files.items()
+                ):
+                    continue
+        raise ValueError(f"Invalid evidence for artifact {name!r}")
+    return records
+
+
+def _gate_pass(value: object, stage: PlannedStage, attempt_id: str) -> dict[str, object]:
+    if value is None:
+        raise ValueError("No trusted passing result was recorded for this attempt")
+    result = _object(value)
+    if result.get("attempt_id") != attempt_id:
+        raise ValueError("Gate pass does not match the recorded attempt")
+    return _validate_artifact_records(result.get("artifacts"), stage.outputs)
+
+
+def _verify_completion(
+    run: RunSnapshot, stage: PlannedStage, inputs: object, claimed: object = None,
+) -> dict[str, dict]:
+    from .stage_evidence import completion_evidence
+
+    expected = _validate_artifact_records(claimed, stage.outputs) if claimed is not None else None
+    revisions = {
+        name: artifact["revision"] for name, artifact in (expected or {}).items() if artifact["kind"] == "revision"
+    }
+    actual = completion_evidence(run, stage, inputs, revisions)
+    if expected is not None and actual != expected:
+        raise ArtifactError("Output evidence differs from the declared files or revisions")
+    return actual
 
 
 def _read_plan(value: str) -> tuple[tuple[PlannedStage, ...], tuple[str, ...]]:
@@ -231,6 +300,11 @@ class RunStore:
                     fd = os.open(self.database_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     os.close(fd)
                 self._check_path(self.database_path)
+                if write and not new:
+                    # SQLite can recover a rollback journal when opened for writing.
+                    # Check the version read-only before allowing that on existing state.
+                    with closing(sqlite3.connect(f"{self.database_path.as_uri()}?mode=ro", uri=True, timeout=0)) as probe:
+                        _validate_version(probe)
                 mode = "rw" if write else "ro"
                 uri = f"{self.database_path.as_uri()}?mode={mode}"
                 db = resources.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=0)))
@@ -253,9 +327,7 @@ class RunStore:
                 raise RunStateError(f"Cannot use state database {self.database_path}: {exc}") from exc
 
     def _validate_database(self, db: sqlite3.Connection) -> None:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION:
-            raise ValueError(f"unsupported schema version {version}; expected {SCHEMA_VERSION}")
+        _validate_version(db)
         if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
             raise ValueError("SQLite integrity check failed")
         schema = dict(db.execute("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL"))
@@ -276,13 +348,21 @@ class RunStore:
         mapping = _object(_loads(row["artifact_mapping"]))
         refs = _strings(_loads(row["change_refs"]))
         stages = {}
-        kinds = {stage.id: stage.kind for stage in plan}
+        planned = {stage.id: stage for stage in plan}
         for record in db.execute("SELECT * FROM stages WHERE run_id = ?", (row["id"],)):
+            stage = planned[record["stage_id"]]
             status = StageStatus(record["status"])
             attempt_id = record["attempt_id"]
+            started_order = record["started_order"]
             evidence = _object(_loads(record["evidence"]))
             resolution = _object(_loads(record["resolution"])) if record["resolution"] is not None else None
-            if kinds.get(record["stage_id"]) == "approval" and status is not StageStatus.PENDING:
+            if status is StageStatus.PENDING:
+                if started_order is not None or attempt_id is not None or evidence or resolution is not None:
+                    raise ValueError("pending stage has attempt data")
+                stages[stage.id] = StageRecord(status, None, evidence)
+                continue
+            _validate_artifact_records(evidence["inputs"], stage.required_artifacts)
+            if stage.kind == "approval":
                 decision = _object(evidence["approval"])
                 if (
                     status not in (StageStatus.SUCCEEDED, StageStatus.REJECTED)
@@ -294,17 +374,27 @@ class RunStore:
                     or not isinstance(decision.get("review_id"), str) or not decision["review_id"]
                 ):
                     raise ValueError("invalid approval decision")
-                _object(evidence["inputs"])
-                _object(evidence["artifacts"])
-                stages[record["stage_id"]] = StageRecord(status, None, evidence)
+                _validate_artifact_records(evidence["artifacts"], stage.outputs if status is StageStatus.SUCCEEDED else ())
+                stages[stage.id] = StageRecord(status, None, evidence, started_order=started_order)
                 continue
-            if status is StageStatus.PENDING:
-                if attempt_id is not None or evidence or resolution is not None:
-                    raise ValueError("pending stage has attempt data")
-            elif not attempt_id or status is StageStatus.REJECTED:
+            if not attempt_id or status is StageStatus.REJECTED:
                 raise ValueError("attempted stage is missing its attempt ID")
-            if status is StageStatus.IN_PROGRESS and (row["stopped"] or evidence or resolution is not None):
+            if status is StageStatus.IN_PROGRESS and (
+                row["stopped"] or resolution is not None or evidence.keys() - {"inputs", "gate_pass"}
+            ):
                 raise ValueError("invalid in-progress attempt")
+            if "gate_pass" in evidence:
+                if stage.kind != "deterministic_gate" or status not in (
+                    StageStatus.IN_PROGRESS, StageStatus.SUCCEEDED, StageStatus.STOPPED,
+                ):
+                    raise ValueError("unexpected gate pass")
+                _gate_pass(evidence["gate_pass"], stage, attempt_id)
+            if status is StageStatus.SUCCEEDED:
+                outputs = _validate_artifact_records(evidence["artifacts"], stage.outputs)
+                if stage.kind == "deterministic_gate" and _gate_pass(
+                    evidence["gate_pass"], stage, attempt_id,
+                ) != outputs:
+                    raise ValueError("saved gate pass differs from output evidence")
             if resolution is not None:
                 operator = resolution.get("operator")
                 recorded_at = resolution.get("recorded_at")
@@ -316,13 +406,21 @@ class RunStore:
                     or datetime.fromisoformat(recorded_at).tzinfo is None
                 ):
                     raise ValueError("invalid interruption resolution")
-            if status is StageStatus.STOPPED and (resolution is None or evidence):
+            if status is StageStatus.STOPPED and (resolution is None or evidence.keys() - {"inputs", "gate_pass"}):
                 raise ValueError("invalid stopped attempt")
-            stages[record["stage_id"]] = StageRecord(status, attempt_id, evidence, resolution)
+            stages[stage.id] = StageRecord(status, attempt_id, evidence, resolution, started_order)
         if not row["id"] or set(stages) != {stage.id for stage in plan}:
             raise ValueError("stage records do not match the saved run")
         if sum(stage.status is StageStatus.STOPPED for stage in stages.values()) != row["stopped"]:
             raise ValueError("run status does not match its stopped attempt")
+        prior_succeeded = True
+        for order, stage in enumerate(plan, 1):
+            record = stages[stage.id]
+            if record.status is not StageStatus.PENDING and (
+                not prior_succeeded or record.started_order != order
+            ):
+                raise ValueError(f"invalid execution order for stage {stage.id!r}")
+            prior_succeeded = prior_succeeded and record.status is StageStatus.SUCCEEDED
         return RunSnapshot(
             row["id"], self.project_root, plan, skipped, mapping, refs, stages, bool(row["stopped"]),
         )
@@ -392,24 +490,35 @@ class RunStore:
             raise RunStateError("The operator must confirm that prior work has stopped")
         if stop_run and evidence is not None:
             raise RunStateError("Choose either verified completion or stopping the run")
-        if not stop_run and not evidence:
-            raise RunStateError("Verified completion requires evidence")
         resolution = _dumps({
             "operator": operator,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
             "prior_work_stopped": True,
         })
-        encoded_evidence = _dumps(dict(evidence or {}))
         with self._project_lock(), self._database(write=True) as db:
             run = self._run(db, run_id)
-            stage = run.stages.get(stage_id)
-            if stage is None or stage.status is not StageStatus.IN_PROGRESS or stage.attempt_id != attempt_id:
+            record = run.stages.get(stage_id)
+            if record is None or record.status is not StageStatus.IN_PROGRESS or record.attempt_id != attempt_id:
                 raise RunStateError(f"No matching interrupted attempt for run {run_id}, stage {stage_id}")
+            stage = run.require_next_stage(stage_id, StageStatus.IN_PROGRESS)
+            verified = dict(record.evidence)
+            if not stop_run:
+                try:
+                    if not isinstance(evidence, Mapping) or set(evidence) != {"artifacts"}:
+                        raise ValueError("Verified completion requires declared artifact evidence")
+                    claimed = _validate_artifact_records(evidence["artifacts"], stage.outputs)
+                    if stage.kind == "deterministic_gate":
+                        trusted = _gate_pass(verified.get("gate_pass"), stage, attempt_id)
+                        if trusted != claimed:
+                            raise ValueError("Recovery evidence differs from the recorded trusted gate pass")
+                    verified["artifacts"] = _verify_completion(run, stage, verified["inputs"], claimed)
+                except ValueError as exc:
+                    raise RunStateError(f"Cannot recover {stage_id!r}: {exc}") from exc
             status = StageStatus.STOPPED if stop_run else StageStatus.SUCCEEDED
             with db:
                 db.execute(
                     "UPDATE stages SET status = ?, evidence = ?, resolution = ? WHERE run_id = ? AND stage_id = ?",
-                    (status, encoded_evidence, resolution, run_id, stage_id),
+                    (status, _dumps(verified), resolution, run_id, stage_id),
                 )
                 if stop_run:
                     db.execute("UPDATE runs SET stopped = 1 WHERE id = ?", (run_id,))
@@ -422,41 +531,68 @@ class RunExecution:
     def __init__(self, db: sqlite3.Connection, snapshot: RunSnapshot):
         self._db = db
         self.snapshot = snapshot
-        self._stage_id: str | None = None
+        self._stage: PlannedStage | None = None
+        self._attempt_id: str | None = None
+        self.inputs: dict[str, ArtifactEvidence] = {}
+        self._evidence: dict[str, object] = {}
         self._finished = False
 
     def start(self, stage_id: str) -> str:
-        if self._stage_id is not None or self._finished:
+        from .stage_evidence import resolve_inputs
+
+        if self._stage is not None or self._finished:
             raise RunStateError("This execution already started an attempt")
-        record = self.snapshot.stages.get(stage_id)
-        if record is None or record.status is not StageStatus.PENDING:
-            raise RunStateError(f"Stage {stage_id!r} is not pending in run {self.snapshot.id}")
-        if any(stage.id == stage_id and stage.kind == "approval" for stage in self.snapshot.plan):
+        stage = self.snapshot.require_next_stage(stage_id, StageStatus.PENDING)
+        if stage.kind == "approval":
             raise RunStateError(f"Stage {stage_id!r} requires a human decision")
+        inputs = resolve_inputs(self.snapshot, stage, GitRevisions(self.snapshot.project_root))
+        evidence = {"inputs": {name: asdict(item) for name, item in inputs.items()}}
         attempt_id = uuid4().hex
         with self._db:
             result = self._db.execute(
-                "UPDATE stages SET status = ?, attempt_id = ? WHERE run_id = ? AND stage_id = ? AND status = ?",
-                (StageStatus.IN_PROGRESS, attempt_id, self.snapshot.id, stage_id, StageStatus.PENDING),
+                """UPDATE stages SET status = ?, attempt_id = ?, started_order = ?, evidence = ?
+                   WHERE run_id = ? AND stage_id = ? AND status = ?""",
+                (StageStatus.IN_PROGRESS, attempt_id, self.snapshot.plan.index(stage) + 1, _dumps(evidence),
+                 self.snapshot.id, stage_id, StageStatus.PENDING),
             )
             if result.rowcount != 1:
                 raise RunStateError(f"Stage {stage_id!r} is not pending in run {self.snapshot.id}")
-        self._stage_id = stage_id
+        self._stage = stage
+        self._attempt_id = attempt_id
+        self.inputs = inputs
+        self._evidence = evidence
         return attempt_id
+
+    def require_approval(self, stage_id: str, *, approved: bool) -> PlannedStage:
+        if self._stage is not None or self._finished:
+            raise RunStateError("This execution already recorded a transition")
+        stage = next((item for item in self.snapshot.plan if item.id == stage_id and item.kind == "approval"), None)
+        if stage is None:
+            raise RunStateError(f"Stage {stage_id!r} is unavailable for an approval decision")
+        status = self.snapshot.stages[stage_id].status
+        if status is StageStatus.PENDING:
+            return self.snapshot.require_next_stage(stage_id, status)
+        if status is not StageStatus.SUCCEEDED:
+            raise RunStateError(f"Approval {stage_id!r} has already been rejected")
+        affected = {stage_id}
+        for later in self.snapshot.plan[self.snapshot.plan.index(stage) + 1:]:
+            depends_on_gate = bool(affected.intersection(later.dependencies))
+            if depends_on_gate:
+                affected.add(later.id)
+            if (depends_on_gate or not approved) and self.snapshot.stages[later.id].status is not StageStatus.PENDING:
+                raise RunStateError(f"Approval {stage_id!r} affects completed work. Create a new run")
+        return stage
 
     def record_approval(
         self, stage_id: str, *, approved: bool, operator: str, review_id: str,
         inputs: Mapping[str, object], artifacts: Mapping[str, object],
     ) -> dict[str, str]:
         """Commit a human decision under the same lock used by advance."""
-        if self._stage_id is not None or self._finished or not any(
-            stage.id == stage_id and stage.kind == "approval" for stage in self.snapshot.plan
-        ):
-            raise RunStateError(f"Stage {stage_id!r} is unavailable for an approval decision")
-        if self.snapshot.stages[stage_id].status not in (StageStatus.PENDING, StageStatus.SUCCEEDED):
-            raise RunStateError(f"Approval {stage_id!r} has already been rejected")
+        stage = self.require_approval(stage_id, approved=approved)
         if not operator.strip() or not review_id:
             raise RunStateError("Approval requires an operator and a review ID")
+        _validate_artifact_records(dict(inputs), stage.required_artifacts)
+        _validate_artifact_records(dict(artifacts), stage.outputs if approved else ())
         decision = {
             "decision": "approve" if approved else "reject",
             "operator": operator,
@@ -467,23 +603,57 @@ class RunExecution:
         status = StageStatus.SUCCEEDED if approved else StageStatus.REJECTED
         with self._db:
             self._db.execute(
-                "UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
-                (status, evidence, self.snapshot.id, stage_id),
+                "UPDATE stages SET status = ?, started_order = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
+                (status, self.snapshot.plan.index(stage) + 1, evidence, self.snapshot.id, stage_id),
             )
         self._finished = True
         return decision
 
+    def _record_gate_pass(self, revisions: Mapping[str, str]) -> None:
+        from .stage_evidence import completion_evidence
+
+        stage = self._stage
+        if stage is None or stage.kind != "deterministic_gate" or self._finished or "gate_pass" in self._evidence:
+            raise RunStateError("This execution has no unrecorded deterministic gate result")
+        artifacts = completion_evidence(self.snapshot, stage, self._evidence["inputs"], revisions)
+        gate_pass = {"attempt_id": self._attempt_id, "artifacts": artifacts}
+        evidence = {**self._evidence, "gate_pass": gate_pass}
+        self._write_outcome(StageStatus.IN_PROGRESS, evidence)
+        self._evidence = evidence
+
     def finish(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
-        if self._stage_id is None or self._finished:
+        stage = self._stage
+        if stage is None or self._finished:
             raise RunStateError("This execution has no unfinished attempt")
         if status not in (StageStatus.SUCCEEDED, StageStatus.FAILED, StageStatus.TIMED_OUT):
             raise RunStateError(f"Invalid final attempt status: {status}")
+        saved = {**evidence, "inputs": self._evidence["inputs"]}
+        if saved.keys() & {"artifacts", "gate_pass"}:
+            raise RunStateError("Completion evidence is recorded by the run store")
+        if status is StageStatus.SUCCEEDED:
+            claimed = None
+            if stage.kind == "deterministic_gate":
+                gate_pass = self._evidence.get("gate_pass")
+                try:
+                    claimed = _gate_pass(gate_pass, stage, self._attempt_id)
+                except ValueError as exc:
+                    raise ArtifactError(str(exc)) from exc
+                saved["gate_pass"] = gate_pass
+            saved["artifacts"] = _verify_completion(self.snapshot, stage, saved["inputs"], claimed)
+        self._write_outcome(status, saved)
+        self._finished = True
+
+    def _write_outcome(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
+        assert self._stage is not None
         try:
             with self._db:
-                self._db.execute(
-                    "UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
-                    (status, _dumps(dict(evidence)), self.snapshot.id, self._stage_id),
+                result = self._db.execute(
+                    """UPDATE stages SET status = ?, evidence = ?
+                       WHERE run_id = ? AND stage_id = ? AND attempt_id = ? AND status = ?""",
+                    (status, _dumps(dict(evidence)), self.snapshot.id, self._stage.id, self._attempt_id,
+                     StageStatus.IN_PROGRESS),
                 )
+                if result.rowcount != 1:
+                    raise RunStateError("The recorded in-progress attempt changed")
         except sqlite3.Error as exc:
             raise RunStateError(f"Cannot write attempt outcome for run {self.snapshot.id}: {exc}") from exc
-        self._finished = True
