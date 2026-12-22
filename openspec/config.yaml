@@ -5,10 +5,10 @@ skillsScope: project
 # Add only constraints that should guide OpenSpec artifacts and workflows.
 # Include constraints an agent cannot infer by reading the code.
 # Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  Write new OpenSpec documents and revisions in plain English at CEFR B2 level.
+  Use short, direct sentences. Preserve precise technical terms, API names,
+  and requirement keywords such as SHALL and MUST.
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
