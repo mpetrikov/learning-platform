@@ -46,6 +46,35 @@ An `in_progress` stage has no recorded outcome. If the original process ended, t
 
 The store reports unreadable, corrupt, or unsupported state with the database path. Keep the database and any sidecar files together for recovery. Use a verified backup or a compatible version to recover state before proceeding.
 
+## Advance a supervised OpenCode run
+
+Run these commands from the harness repository. Set `PROJECT` to the absolute path of one trusted project with OpenCode configured. Write `artifact-map.json` in that project. The following mapping is enough for the requirements stage. Each path is relative to the target project root.
+
+```json
+{
+  "change-request": {"kind": "files", "paths": ["request.md"]},
+  "proposal": {"kind": "files", "paths": ["docs/proposal.md"]},
+  "specifications": {"kind": "files", "paths": ["docs/specification.md"]},
+  "acceptance-criteria": {"kind": "files", "paths": ["docs/acceptance-criteria.md"]}
+}
+```
+
+```sh
+PROJECT=/path/to/project
+RUN_ID=$(python3 -m harness run create --project-root "$PROJECT" --artifact-map "$PROJECT/artifact-map.json")
+python3 -m harness run inspect --project-root "$PROJECT" "$RUN_ID"
+python3 -m harness run advance --project-root "$PROJECT" "$RUN_ID" --timeout 120
+```
+
+Create saves the sequential plan and its bindings. Use the same scope flags as `plan` and repeat `--change-ref` to pass selected OpenSpec references to agents. A binding can point to several files. Missing or changed evidence blocks stages that need it. A successful agent call completes its stage only after the required outputs are verified. Inspect returns the saved status and evidence, including recorded backend results.
+
+Each `advance` runs at most one stage and prints a JSON outcome. `completed` and `run_complete` return exit code `0`. Other outcomes return `1`. The example's next advance stops at `requirements-approval` with `waiting_approval`. Recording decisions is the next milestone. Failures and timeouts stop the run from progressing. Interrupted attempts need the operator check described above before any run for that project can dispatch again.
+
+Deterministic gates require an explicit `--check` selection on the advance that reaches them. The built-in handlers use these bindings and evidence.
+
+- `--check integration` records the current clean Git checkout as `integrated-revision`. Bind that artifact as `{"kind": "revision"}` and prepare the candidate commit before advancing. QA, reviews, and release use this exact commit. Keep reports they generate in project-owned Git-ignored paths so writing a report can leave the checkout clean.
+- `--check quality-gate` checks `test-results`, `code-review-result`, and any applicable `design-review-result` and `security-review-result`. Bind each result to one JSON file containing `passed: true` and `revision` with the full integrated commit ID. Bind `quality-gate-evidence` to one file for the report from the check.
+
 ## Run one prompt from Python
 
 From the repository root, with OpenCode 1.19.6 installed and its provider

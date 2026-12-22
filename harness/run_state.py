@@ -246,7 +246,10 @@ class RunStore:
                     db.commit()  # Keep external work outside SQLite transactions.
             except (OSError, sqlite3.Error, ValueError, KeyError, RecursionError) as exc:
                 raise RunStateError(f"Cannot use state database {self.database_path}: {exc}") from exc
-            yield db
+            try:
+                yield db
+            except sqlite3.Error as exc:
+                raise RunStateError(f"Cannot use state database {self.database_path}: {exc}") from exc
 
     def _validate_database(self, db: sqlite3.Connection) -> None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -428,9 +431,12 @@ class RunExecution:
             raise RunStateError("This execution has no unfinished attempt")
         if status not in (StageStatus.SUCCEEDED, StageStatus.FAILED, StageStatus.TIMED_OUT):
             raise RunStateError(f"Invalid final attempt status: {status}")
-        with self._db:
-            self._db.execute(
-                "UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
-                (status, _dumps(dict(evidence)), self.snapshot.id, self._stage_id),
-            )
+        try:
+            with self._db:
+                self._db.execute(
+                    "UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
+                    (status, _dumps(dict(evidence)), self.snapshot.id, self._stage_id),
+                )
+        except sqlite3.Error as exc:
+            raise RunStateError(f"Cannot write attempt outcome for run {self.snapshot.id}: {exc}") from exc
         self._finished = True

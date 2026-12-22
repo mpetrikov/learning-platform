@@ -10,9 +10,9 @@ Follow the [design](design.md) and the [orchestration spec](specs/workflow-orche
 
 ## 2. Sequential SDLC orchestrator
 
-- [ ] 2.1 Add a one-stage operation with a structured outcome and call it once per explicit advance. Use the saved plan and an injected execution adapter. Test that a newly ready stage waits for the next advance and that failures, timeouts, or interruptions block dispatch. Keep approval stages blocked until group 3.
-- [ ] 2.2 Resolve originals through the project-supplied artifact mapping and add explicit deterministic check handlers. Test the same workflow in two projects with different bindings. Test saved bindings, missing or changed inputs, path and symlink escapes, missing outputs after agent success, and review against the integrated revision. Verify a missing or failed check never releases dependent stages.
-- [ ] 2.3 Connect the operator entry point to OpenCode and document supervised use. Test the entry point with a fake adapter and verify both existing plan modes remain execution-free.
+- [x] 2.1 Add a one-stage operation with a structured outcome and call it once per explicit advance. Use the saved plan and an injected execution adapter. Test that a newly ready stage waits for the next advance and that failures, timeouts, or interruptions block dispatch. Keep approval stages blocked until group 3.
+- [x] 2.2 Resolve originals through the project-supplied artifact mapping and add explicit deterministic check handlers. Test the same workflow in two projects with different bindings. Test saved bindings, missing or changed inputs, path and symlink escapes, missing outputs after agent success, and review against the integrated revision. Verify a missing or failed check never releases dependent stages.
+- [x] 2.3 Connect the operator entry point to OpenCode and document supervised use. Test the entry point with a fake adapter and verify both existing plan modes remain execution-free.
 
 ## 3. Runtime human approval gates
 

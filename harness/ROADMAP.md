@@ -20,7 +20,7 @@
 #### Minimal supervised OpenCode orchestration
 
 - [x] Persistent execution state.
-- [ ] Sequential SDLC orchestrator.
+- [x] Sequential SDLC orchestrator. Each explicit advance runs at most one stage and verifies original artifact evidence before continuing.
 - [ ] Runtime approval gates.
 
 #### Follow-up work
