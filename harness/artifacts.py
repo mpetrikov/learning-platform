@@ -4,6 +4,8 @@ import hashlib
 import os
 import re
 import subprocess
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,18 +18,20 @@ class ArtifactError(ValueError):
 class ArtifactBinding:
     kind: str
     paths: tuple[str, ...] = ()
+    reuse_original: bool = False
 
     @classmethod
     def parse(cls, artifact: str, value: object) -> "ArtifactBinding":
         if isinstance(value, dict):
             if value == {"kind": "revision"}:
                 return cls("revision")
-            if set(value) == {"kind", "paths"} and value["kind"] == "files":
+            if value.get("kind") == "files" and set(value) in ({"kind", "paths"}, {"kind", "paths", "reuse_original"}):
                 paths = value["paths"]
+                reuse = value.get("reuse_original", False)
                 if isinstance(paths, list) and paths and all(
                     isinstance(path, str) and path.strip() and "\0" not in path for path in paths
-                ) and len(set(paths)) == len(paths):
-                    return cls("files", tuple(paths))
+                ) and len(set(paths)) == len(paths) and type(reuse) is bool:
+                    return cls("files", tuple(paths), reuse)
         raise ArtifactError(f"Artifact {artifact!r} has a missing or invalid binding")
 
     def resolve(self, root: Path, artifact: str) -> tuple[Path, ...]:
@@ -72,6 +76,49 @@ def capture_files(root: Path, artifact: str, paths: tuple[Path, ...]) -> Artifac
     return ArtifactEvidence("files", files=files)
 
 
+def require_distinct_files(bindings: Mapping[str, tuple[Path, ...]], *, protected: tuple[Path, ...] = ()) -> None:
+    paths: dict[Path, str | None] = {}
+    identities: dict[tuple[int, int], str | None] = {}
+    for artifact, files in ((None, protected), *bindings.items()):
+        for path in files:
+            previous = paths.setdefault(path, artifact)
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise ArtifactError(f"Cannot identify artifact {artifact!r}: {exc}") from exc
+            else:
+                previous = identities.setdefault((info.st_dev, info.st_ino), previous)
+            if artifact != previous:
+                raise ArtifactError(f"Artifacts {previous or 'gate inputs'!r} and {artifact!r} share a file")
+
+
+def publish_file(path: Path, content: bytes) -> None:
+    """Publish complete bytes without replacing an existing file."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".harness-", delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                if path.is_symlink() or not path.is_file():
+                    raise ArtifactError(f"Publication path {path} is not a regular file")
+                with path.open("rb") as existing:
+                    if existing.read(len(content) + 1) != content:
+                        raise ArtifactError(f"Publication path {path} already contains different content")
+        finally:
+            temporary.unlink()
+    except OSError as exc:
+        raise ArtifactError(f"Cannot publish artifact {path}: {exc}") from exc
+
+
 class GitRevisions:
     """Read commit evidence from the Git checkout at the exact project root."""
 
@@ -79,18 +126,21 @@ class GitRevisions:
         self.root = root
 
     def _git(self, *arguments: str) -> str:
+        return self._git_bytes(*arguments).decode("utf-8", errors="surrogateescape").removesuffix("\n")
+
+    def _git_bytes(self, *arguments: str) -> bytes:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env["GIT_OPTIONAL_LOCKS"] = "0"
         try:
             result = subprocess.run(
                 ["git", "-c", "core.fsmonitor=false", *arguments], cwd=self.root, env=env,
-                check=True, capture_output=True, text=True, errors="replace", timeout=10,
+                check=True, capture_output=True, timeout=10,
             )
         except subprocess.CalledProcessError as exc:
-            raise ArtifactError(f"Git revision check failed: {exc.stderr.strip()}") from exc
+            raise ArtifactError(f"Git revision check failed: {exc.stderr.decode(errors='replace').strip()}") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ArtifactError(f"Git revision check failed: {exc}") from exc
-        return result.stdout.removesuffix("\n")
+        return result.stdout
 
     def _check_root(self) -> None:
         if Path(self._git("rev-parse", "--show-toplevel")).resolve() != self.root:
@@ -110,3 +160,20 @@ class GitRevisions:
         if self._git("rev-parse", "--verify", f"{revision}^{{commit}}") != revision:
             raise ArtifactError("The recorded revision does not identify a commit")
         return revision
+
+    def changed_paths(self, baseline: str, candidate: str) -> set[str]:
+        try:
+            self._git("merge-base", "--is-ancestor", baseline, candidate)
+        except ArtifactError as exc:
+            raise ArtifactError("The integrated revision must descend from the source baseline") from exc
+        paths = self._git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", baseline, candidate, "--")
+        return set(paths.rstrip("\0").split("\0")) if paths else set()
+
+    def verify_tree_files(self, revision: str, artifact: str, files: Mapping[str, str]) -> None:
+        for path, digest in files.items():
+            try:
+                content = self._git_bytes("cat-file", "blob", f"{revision}:{path}")
+            except ArtifactError as exc:
+                raise ArtifactError(f"Candidate lacks committed file {path!r} for {artifact!r}") from exc
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise ArtifactError(f"Candidate file {path!r} differs from recorded {artifact!r} evidence")

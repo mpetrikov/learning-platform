@@ -7,19 +7,15 @@ import sqlite3
 import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .artifacts import ArtifactError, GitRevisions
+from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions
 from .planning import Plan
 from .workflow import STAGE_TYPES
-
-if TYPE_CHECKING:
-    from .artifacts import ArtifactEvidence
 
 if os.name == "posix":
     import fcntl
@@ -113,6 +109,17 @@ class RunSnapshot:
             raise RunStateError(f"Stage {stage_id!r} is not {status} and next in run {self.id}")
         return stage
 
+    def prerequisites(self, stage: PlannedStage | None) -> tuple[PlannedStage, ...]:
+        if stage is None:
+            return self.plan
+        required = set(stage.dependencies)
+        prerequisites = []
+        for item in reversed(self.plan):
+            if item.id in required:
+                prerequisites.append(item)
+                required.update(item.dependencies)
+        return tuple(reversed(prerequisites))
+
 
 def _strings(value: object) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
@@ -142,6 +149,14 @@ def _validate_version(db: sqlite3.Connection) -> None:
         raise ValueError(f"unsupported schema version {version}; expected {SCHEMA_VERSION}")
 
 
+def _valid_file_records(files: object, *, allow_missing: bool = False) -> bool:
+    return isinstance(files, dict) and bool(files) and all(
+        isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
+        and (allow_missing and digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
+        for path, digest in files.items()
+    )
+
+
 def _validate_artifact_records(value: object, names: tuple[str, ...]) -> dict[str, object]:
     records = _object(value)
     if records.keys() != set(names):
@@ -153,13 +168,8 @@ def _validate_artifact_records(value: object, names: tuple[str, ...]) -> dict[st
             if kind == "revision" and files is None and isinstance(revision, str):
                 if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
                     continue
-            if kind == "files" and revision is None and isinstance(files, dict) and files:
-                if all(
-                    isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
-                    and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-                    for path, digest in files.items()
-                ):
-                    continue
+            if kind == "files" and revision is None and _valid_file_records(files):
+                continue
         raise ValueError(f"Invalid evidence for artifact {name!r}")
     return records
 
@@ -174,18 +184,48 @@ def _gate_pass(value: object, stage: PlannedStage, attempt_id: str) -> dict[str,
 
 
 def _verify_completion(
-    run: RunSnapshot, stage: PlannedStage, inputs: object, claimed: object = None,
+    run: RunSnapshot, stage: PlannedStage, attempt_id: str, started: Mapping[str, object],
+    revisions: Mapping[str, str], claimed: object = None, *, check_checkout: bool = True,
 ) -> dict[str, dict]:
-    from .stage_evidence import completion_evidence
+    from .stage_evidence import completion_evidence, verify_production
 
     expected = _validate_artifact_records(claimed, stage.outputs) if claimed is not None else None
-    revisions = {
-        name: artifact["revision"] for name, artifact in (expected or {}).items() if artifact["kind"] == "revision"
-    }
-    actual = completion_evidence(run, stage, inputs, revisions)
+    actual = completion_evidence(run, stage, started["inputs"], revisions, check_checkout=check_checkout)
     if expected is not None and actual != expected:
         raise ArtifactError("Output evidence differs from the declared files or revisions")
+    verify_production(run, stage, attempt_id, started, actual)
     return actual
+
+
+def _output_revisions(artifacts: Mapping[str, dict]) -> dict[str, str]:
+    return {name: item["revision"] for name, item in artifacts.items() if item["kind"] == "revision"}
+
+
+def _verify_gates(db: sqlite3.Connection, run: RunSnapshot, stage: PlannedStage | None) -> None:
+    for gate in run.prerequisites(stage):
+        record = run.stages[gate.id]
+        if gate.kind != "deterministic_gate" or record.status is not StageStatus.SUCCEEDED:
+            continue
+        saved = record.evidence
+        if "gate_invalidation" in saved:
+            raise ArtifactError(f"Gate {gate.id!r} is stale: {saved['gate_invalidation']['reason']}")
+        try:
+            assert record.attempt_id is not None
+            _verify_completion(
+                run, gate, record.attempt_id, saved, _output_revisions(saved["artifacts"]), saved["artifacts"],
+                check_checkout=False,
+            )
+        except ArtifactError as exc:
+            invalidated = {**saved, "gate_invalidation": {
+                "reason": str(exc), "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }}
+            with db:
+                db.execute(
+                    "UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = ?",
+                    (_dumps(invalidated), run.id, gate.id),
+                )
+            run.stages[gate.id] = replace(record, evidence=invalidated)
+            raise ArtifactError(f"Gate {gate.id!r} is stale: {exc}") from exc
 
 
 def _read_plan(value: str) -> tuple[tuple[PlannedStage, ...], tuple[str, ...]]:
@@ -362,6 +402,15 @@ class RunStore:
                 stages[stage.id] = StageRecord(status, None, evidence)
                 continue
             _validate_artifact_records(evidence["inputs"], stage.required_artifacts)
+            if "gate_invalidation" in evidence:
+                invalidation = _object(evidence["gate_invalidation"])
+                if (
+                    stage.kind != "deterministic_gate" or status is not StageStatus.SUCCEEDED
+                    or not isinstance(invalidation.get("reason"), str) or not invalidation["reason"]
+                    or not isinstance(invalidation.get("recorded_at"), str)
+                    or datetime.fromisoformat(invalidation["recorded_at"]).tzinfo is None
+                ):
+                    raise ValueError("invalid deterministic gate invalidation")
             if stage.kind == "approval":
                 decision = _object(evidence["approval"])
                 if (
@@ -379,8 +428,14 @@ class RunStore:
                 continue
             if not attempt_id or status is StageStatus.REJECTED:
                 raise ValueError("attempted stage is missing its attempt ID")
+            if "starting_outputs" in evidence:
+                starting = _object(evidence["starting_outputs"])
+                if not starting.keys() <= set(stage.outputs) or not all(
+                    _valid_file_records(files, allow_missing=True) for files in starting.values()
+                ):
+                    raise ValueError("invalid starting output evidence")
             if status is StageStatus.IN_PROGRESS and (
-                row["stopped"] or resolution is not None or evidence.keys() - {"inputs", "gate_pass"}
+                row["stopped"] or resolution is not None or evidence.keys() - {"inputs", "starting_outputs", "gate_pass"}
             ):
                 raise ValueError("invalid in-progress attempt")
             if "gate_pass" in evidence:
@@ -406,7 +461,9 @@ class RunStore:
                     or datetime.fromisoformat(recorded_at).tzinfo is None
                 ):
                     raise ValueError("invalid interruption resolution")
-            if status is StageStatus.STOPPED and (resolution is None or evidence.keys() - {"inputs", "gate_pass"}):
+            if status is StageStatus.STOPPED and (
+                resolution is None or evidence.keys() - {"inputs", "starting_outputs", "gate_pass"}
+            ):
                 raise ValueError("invalid stopped attempt")
             stages[stage.id] = StageRecord(status, attempt_id, evidence, resolution, started_order)
         if not row["id"] or set(stages) != {stage.id for stage in plan}:
@@ -504,6 +561,7 @@ class RunStore:
             verified = dict(record.evidence)
             if not stop_run:
                 try:
+                    _verify_gates(db, run, stage)
                     if not isinstance(evidence, Mapping) or set(evidence) != {"artifacts"}:
                         raise ValueError("Verified completion requires declared artifact evidence")
                     claimed = _validate_artifact_records(evidence["artifacts"], stage.outputs)
@@ -511,7 +569,9 @@ class RunStore:
                         trusted = _gate_pass(verified.get("gate_pass"), stage, attempt_id)
                         if trusted != claimed:
                             raise ValueError("Recovery evidence differs from the recorded trusted gate pass")
-                    verified["artifacts"] = _verify_completion(run, stage, verified["inputs"], claimed)
+                    verified["artifacts"] = _verify_completion(
+                        run, stage, attempt_id, verified, _output_revisions(claimed), claimed,
+                    )
                 except ValueError as exc:
                     raise RunStateError(f"Cannot recover {stage_id!r}: {exc}") from exc
             status = StageStatus.STOPPED if stop_run else StageStatus.SUCCEEDED
@@ -534,19 +594,22 @@ class RunExecution:
         self._stage: PlannedStage | None = None
         self._attempt_id: str | None = None
         self.inputs: dict[str, ArtifactEvidence] = {}
+        self.output_paths: dict[str, tuple[Path, ...]] = {}
         self._evidence: dict[str, object] = {}
         self._finished = False
 
     def start(self, stage_id: str) -> str:
-        from .stage_evidence import resolve_inputs
+        from .stage_evidence import prepare_outputs, resolve_inputs
 
         if self._stage is not None or self._finished:
             raise RunStateError("This execution already started an attempt")
         stage = self.snapshot.require_next_stage(stage_id, StageStatus.PENDING)
         if stage.kind == "approval":
             raise RunStateError(f"Stage {stage_id!r} requires a human decision")
+        self.verify_gates(stage)
         inputs = resolve_inputs(self.snapshot, stage, GitRevisions(self.snapshot.project_root))
-        evidence = {"inputs": {name: asdict(item) for name, item in inputs.items()}}
+        paths, starting = prepare_outputs(self.snapshot, stage, inputs)
+        evidence = {"inputs": {name: asdict(item) for name, item in inputs.items()}, "starting_outputs": starting}
         attempt_id = uuid4().hex
         with self._db:
             result = self._db.execute(
@@ -560,8 +623,12 @@ class RunExecution:
         self._stage = stage
         self._attempt_id = attempt_id
         self.inputs = inputs
+        self.output_paths = paths
         self._evidence = evidence
         return attempt_id
+
+    def verify_gates(self, stage: PlannedStage | None) -> None:
+        _verify_gates(self._db, self.snapshot, stage)
 
     def require_approval(self, stage_id: str, *, approved: bool) -> PlannedStage:
         if self._stage is not None or self._finished:
@@ -569,6 +636,7 @@ class RunExecution:
         stage = next((item for item in self.snapshot.plan if item.id == stage_id and item.kind == "approval"), None)
         if stage is None:
             raise RunStateError(f"Stage {stage_id!r} is unavailable for an approval decision")
+        self.verify_gates(stage)
         status = self.snapshot.stages[stage_id].status
         if status is StageStatus.PENDING:
             return self.snapshot.require_next_stage(stage_id, status)
@@ -609,13 +677,17 @@ class RunExecution:
         self._finished = True
         return decision
 
-    def _record_gate_pass(self, revisions: Mapping[str, str]) -> None:
-        from .stage_evidence import completion_evidence
-
+    def _record_gate_pass(
+        self, revisions: Mapping[str, str], published: Mapping[str, ArtifactEvidence] | None = None,
+    ) -> None:
         stage = self._stage
         if stage is None or stage.kind != "deterministic_gate" or self._finished or "gate_pass" in self._evidence:
             raise RunStateError("This execution has no unrecorded deterministic gate result")
-        artifacts = completion_evidence(self.snapshot, stage, self._evidence["inputs"], revisions)
+        assert self._attempt_id is not None
+        artifacts = _verify_completion(self.snapshot, stage, self._attempt_id, self._evidence, revisions)
+        for name, item in (published or {}).items():
+            if artifacts.get(name) != asdict(item):
+                raise ArtifactError(f"Published output {name!r} differs from the trusted result")
         gate_pass = {"attempt_id": self._attempt_id, "artifacts": artifacts}
         evidence = {**self._evidence, "gate_pass": gate_pass}
         self._write_outcome(StageStatus.IN_PROGRESS, evidence)
@@ -627,10 +699,12 @@ class RunExecution:
             raise RunStateError("This execution has no unfinished attempt")
         if status not in (StageStatus.SUCCEEDED, StageStatus.FAILED, StageStatus.TIMED_OUT):
             raise RunStateError(f"Invalid final attempt status: {status}")
-        saved = {**evidence, "inputs": self._evidence["inputs"]}
-        if saved.keys() & {"artifacts", "gate_pass"}:
+        if evidence.keys() & {"artifacts", "gate_pass", "gate_invalidation", "starting_outputs"}:
             raise RunStateError("Completion evidence is recorded by the run store")
+        saved = {**evidence, **{key: self._evidence[key] for key in ("inputs", "starting_outputs")}}
         if status is StageStatus.SUCCEEDED:
+            assert self._attempt_id is not None
+            self.verify_gates(stage)
             claimed = None
             if stage.kind == "deterministic_gate":
                 gate_pass = self._evidence.get("gate_pass")
@@ -639,7 +713,9 @@ class RunExecution:
                 except ValueError as exc:
                     raise ArtifactError(str(exc)) from exc
                 saved["gate_pass"] = gate_pass
-            saved["artifacts"] = _verify_completion(self.snapshot, stage, saved["inputs"], claimed)
+            saved["artifacts"] = _verify_completion(
+                self.snapshot, stage, self._attempt_id, self._evidence, _output_revisions(claimed or {}), claimed,
+            )
         self._write_outcome(status, saved)
         self._finished = True
 

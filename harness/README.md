@@ -86,8 +86,12 @@ Map approval outputs such as `requirements-decision` to project-owned JSON recei
 
 Deterministic gates require an explicit `--check` selection on the advance that reaches them. The built-in handlers use these bindings and evidence.
 
-- `--check integration` records the current clean Git checkout as `integrated-revision`. Bind that artifact as `{"kind": "revision"}` and prepare the candidate commit before advancing. QA, reviews, and release use this exact commit. Keep reports they generate in project-owned Git-ignored paths so writing a report can leave the checkout clean.
-- `--check quality-gate` checks `test-results`, `code-review-result`, and any applicable `design-review-result` and `security-review-result`. Bind each result to one JSON file containing `passed: true` and `revision` with the full integrated commit ID. Bind `quality-gate-evidence` to one file for the report from the check.
+- `--check integration` verifies a clean Git checkout and records it as `integrated-revision`. Bind it and `source-baseline` as `{"kind": "revision"}`. Without implementation in scope, the checkout must equal the baseline. With implementation in scope, commit each applicable stage's declared source and test files before advancing. The candidate must descend from the baseline and contain the recorded file contents. Keep supplementary reports in project-owned Git-ignored paths. QA, reviews, and release use the verified commit.
+- `--check quality-gate` checks `test-results`, `code-review-result`, and any applicable `design-review-result` and `security-review-result`. Give each report its own JSON file. It must contain the `artifact_id`, producer `stage_id`, saved `attempt_id`, full integrated commit ID as `revision`, and a boolean `passed`. All reports must confirm a pass. Bind `quality-gate-evidence` to a separate output file. If evidence changes after a gate passes, recorded invalidation blocks dependent stages and run completion even after the original bytes are restored.
+
+Generated outputs must be new or have different content from the start of the attempt. For a file output that hands off an existing original document, set `"reuse_original": true` in its file binding. The runner verifies that the saved paths and bytes of that original match at completion and recovery. Independent reports require new attempt evidence.
+
+Older gate results and interrupted attempts may lack the starting output snapshot. The runner preserves their records and requires a new run for work that depends on such a gate. An operator can still stop an interrupted run.
 
 ## Run one prompt from Python
 

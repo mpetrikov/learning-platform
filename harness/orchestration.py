@@ -54,9 +54,14 @@ class ApprovalReview:
 
 @dataclass(frozen=True)
 class CheckContext:
-    project_root: Path
+    run: RunSnapshot
+    attempt_id: str
     inputs: Mapping[str, ArtifactEvidence]
     output_paths: Mapping[str, tuple[Path, ...]]
+
+    @property
+    def project_root(self) -> Path:
+        return self.run.project_root
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,7 @@ class CheckResult:
     passed: bool
     diagnostics: str = ""
     revisions: Mapping[str, str] = field(default_factory=dict)
+    published: Mapping[str, ArtifactEvidence] = field(default_factory=dict)
 
 
 CheckHandler = Callable[[CheckContext], CheckResult]
@@ -105,6 +111,8 @@ class SequentialOrchestrator:
         stage = run.next_stage()
         git = GitRevisions(run.project_root)
         try:
+            if stage is None or stage.kind == "approval":
+                execution.verify_gates(stage)
             _verify_approvals(run, stage, git)
         except ArtifactError as exc:
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id if stage else None, diagnostics=str(exc))
@@ -127,25 +135,22 @@ class SequentialOrchestrator:
                     AdvanceStatus.WAITING_APPROVAL, stage.id, diagnostics="Human approval is required",
                     approval=_review(run, stage, git),
                 )
-            paths = {}
-            for name in stage.outputs:
-                binding = artifact_binding(run, name)
-                if handler is None and binding.kind == "revision":
-                    raise ArtifactError(f"Artifact {name!r} requires revision evidence from a trusted check")
-                paths[name] = binding.resolve(run.project_root, name)
             attempt_id = execution.start(stage.id)
         except ArtifactError as exc:
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics=str(exc))
 
         inputs = execution.inputs
+        paths = execution.output_paths
         evidence: dict[str, object] = {}
         revisions: Mapping[str, str] = {}
+        published: Mapping[str, ArtifactEvidence] = {}
         try:
             if handler is not None:
-                result = handler(CheckContext(run.project_root, inputs, paths))
+                result = handler(CheckContext(run, attempt_id, inputs, paths))
                 status = AdvanceStatus.COMPLETED if result.passed else AdvanceStatus.FAILED
                 diagnostics = result.diagnostics
                 revisions = result.revisions
+                published = result.published
             else:
                 assert stage.role is not None
                 request = ExecutionRequest(stage.role, _prompt(run, stage, inputs, paths), run.project_root, timeout)
@@ -173,7 +178,7 @@ class SequentialOrchestrator:
         try:
             try:
                 if status is AdvanceStatus.COMPLETED and handler is not None:
-                    execution._record_gate_pass(revisions)
+                    execution._record_gate_pass(revisions, published)
                 execution.finish(persisted, evidence)
             except ArtifactError as exc:
                 status = AdvanceStatus.BLOCKED
@@ -242,14 +247,9 @@ def _review(run: RunSnapshot, stage: PlannedStage, git: GitRevisions) -> Approva
 
 
 def _verify_approvals(run: RunSnapshot, stage: PlannedStage | None, git: GitRevisions) -> None:
-    required = {item.id for item in run.plan} if stage is None else set(stage.dependencies)
-    approvals = []
-    for dependency in reversed(run.plan):
-        if dependency.id in required:
-            required.update(dependency.dependencies)
-            if dependency.kind == "approval" and run.stages[dependency.id].status is StageStatus.SUCCEEDED:
-                approvals.append(dependency)
-    for gate in reversed(approvals):
+    for gate in run.prerequisites(stage):
+        if gate.kind != "approval" or run.stages[gate.id].status is not StageStatus.SUCCEEDED:
+            continue
         saved = run.stages[gate.id].evidence
         try:
             review = _review(run, gate, git)
@@ -296,17 +296,22 @@ def _prompt(
     run: RunSnapshot, stage: PlannedStage, inputs: Mapping[str, ArtifactEvidence],
     paths: Mapping[str, tuple[Path, ...]],
 ) -> str:
+    generated, originals = {}, {}
+    for name, files in paths.items():
+        outputs = originals if artifact_binding(run, name).reuse_original else generated
+        outputs[name] = [path.relative_to(run.project_root).as_posix() for path in files]
     data = {
         "stage": stage.id,
         "change_references": run.change_refs,
         "original_inputs": {name: item.reference() for name, item in inputs.items()},
-        "expected_file_outputs": {
-            name: [path.relative_to(run.project_root).as_posix() for path in files] for name, files in paths.items()
-        },
+        "expected_file_outputs": generated,
     }
+    if originals:
+        data["reused_original_outputs"] = originals
     return (
         "Perform only the named SDLC stage in this project. Read the original inputs at the listed "
-        "project-relative paths and use any recorded Git revisions. Write the declared file outputs. "
+        "project-relative paths and use any recorded Git revisions. Write the expected file outputs. "
+        "Preserve any reused originals exactly as provided. "
         "Report blockers to the operator. Do not approve gates or start a later stage.\n\n"
         + json.dumps(data, ensure_ascii=False, indent=2)
     )

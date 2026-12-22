@@ -162,7 +162,8 @@ class ApprovalTests(unittest.TestCase):
         bindings = {name: files(f"records/{name}.json") for name in artifact_names}
         for name in ("source-baseline", "integrated-revision"):
             bindings[name] = {"kind": "revision"}
-        for name in ("backend-changes", "frontend-changes"):
+        source_outputs = ("backend-changes", "frontend-changes", "backend-unit-tests", "frontend-unit-tests")
+        for name in source_outputs:
             bindings[name] = files(f"{name}.txt")
         (self.root / "records").mkdir()
         for name in ("change-request", "design-system", "test-environment"):
@@ -189,7 +190,11 @@ class ApprovalTests(unittest.TestCase):
                 [path] = paths
                 value = f"Original {artifact}"
                 if artifact == "test-results" or artifact.endswith("-review-result"):
-                    value = json.dumps({"passed": True, "revision": integrated})
+                    attempt = self.store.inspect(run.id).stages[name].attempt_id
+                    value = json.dumps({
+                        "passed": True, "revision": integrated, "artifact_id": artifact,
+                        "stage_id": name, "attempt_id": attempt,
+                    })
                 (request.cwd / path).write_text(value, encoding="utf-8")
             if name == "requirements":
                 raise KeyboardInterrupt
@@ -217,7 +222,7 @@ class ApprovalTests(unittest.TestCase):
         for item in stages[1:]:
             with self.subTest(stage=item.id):
                 if item.id == "integration":
-                    git("add", "backend-changes.txt", "frontend-changes.txt")
+                    git("add", *(f"{name}.txt" for name in source_outputs))
                     git("commit", "-qm", "Integrated fixture")
                     integrated = git("rev-parse", "HEAD")
                     self.assertEqual(git("status", "--porcelain=v1", "--untracked-files=all"), "")

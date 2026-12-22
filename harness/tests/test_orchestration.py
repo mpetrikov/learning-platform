@@ -11,10 +11,10 @@ from dataclasses import asdict
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
-from harness.artifacts import ArtifactEvidence, capture_files
+from harness.artifacts import capture_files
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
-from harness.orchestration import AdvanceStatus, CheckContext, CheckResult, SequentialOrchestrator
+from harness.orchestration import AdvanceStatus, CheckResult, SequentialOrchestrator
 from harness.planning import Plan
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import Stage
@@ -180,7 +180,7 @@ class OrchestrationTests(unittest.TestCase):
                                        prior_work_stopped=True, stop_run=True)
 
         def trusted_check(context):
-            report(context)
+            output.write_text(json.dumps({"passed": True, "attempt_id": context.attempt_id}), encoding="utf-8")
             return CheckResult(True)
 
         handler = Mock(side_effect=trusted_check)
@@ -192,12 +192,13 @@ class OrchestrationTests(unittest.TestCase):
         attempt = store.inspect(second.id).stages["gate"]
         self.assertEqual(attempt.evidence["gate_pass"]["attempt_id"], attempt.attempt_id)
         valid = {"artifacts": attempt.evidence["gate_pass"]["artifacts"]}
+        content = output.read_bytes()
         output.write_text('{"passed": false}', encoding="utf-8")
         with self.assertRaisesRegex(RunStateError, "Output evidence differs"):
             store.resolve_interrupted(second.id, "gate", attempt_id=attempt.attempt_id, operator="operator",
                                       prior_work_stopped=True, evidence=valid)
         self.assertIs(store.inspect(second.id).stages["gate"].status, StageStatus.IN_PROGRESS)
-        output.write_text('{"passed": true}', encoding="utf-8")
+        output.write_bytes(content)
         recovered = store.resolve_interrupted(second.id, "gate", attempt_id=attempt.attempt_id, operator="operator",
                                               prior_work_stopped=True, evidence=valid)
         self.assertIs(recovered.stages["gate"].status, StageStatus.SUCCEEDED)
@@ -280,7 +281,7 @@ class OrchestrationTests(unittest.TestCase):
         self.adapter.execute.assert_not_called()
 
     def test_changed_artifact_evidence_blocks_later_stage(self):
-        for is_external in (False, True):
+        for is_external in (True, False):
             with self.subTest(external=is_external):
                 path = self.root / "source.txt"
                 path.write_text("original")
@@ -288,6 +289,12 @@ class OrchestrationTests(unittest.TestCase):
                 run = self.create(first, stage("next", inputs=("source",), dependencies=("first",)),
                                   mapping={"source": files("source.txt")})
                 self.adapter.reset_mock()
+                if not is_external:
+                    def execute(request):
+                        path.write_text("Produced original")
+                        return self.adapter.execute.return_value
+
+                    self.adapter.execute.side_effect = execute
                 runner = SequentialOrchestrator(self.store, self.adapter)
                 self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
                 path.write_text("changed")
@@ -341,9 +348,9 @@ class OrchestrationTests(unittest.TestCase):
         self.git("add", ".gitignore", "example.txt")
         self.git("commit", "-qm", "Initial fixture")
         run = self.create(
-            stage("integration", "deterministic_gate", outputs=("integrated-revision",)),
+            stage("integration", "deterministic_gate", inputs=("source-baseline",), outputs=("integrated-revision",)),
             stage("review", inputs=("integrated-revision",), dependencies=("integration",)),
-            mapping={"integrated-revision": {"kind": "revision"}},
+            mapping={name: {"kind": "revision"} for name in ("source-baseline", "integrated-revision")},
         )
         runner = SequentialOrchestrator(self.store, self.adapter, checks=SDLC_CHECKS)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
@@ -360,24 +367,6 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         self.assertIn(revision, self.adapter.execute.call_args.args[0].prompt)
 
-    def test_quality_gate_requires_affirmative_results_for_current_revision(self):
-        revision = "a" * 40
-        inputs = {"integrated-revision": ArtifactEvidence("revision", revision=revision)}
-        output = self.root / "quality.json"
-        for name in ("test-results", "code-review-result", "security-review-result"):
-            path = self.root / f"{name}.json"
-            path.write_text(json.dumps({"passed": True, "revision": revision}))
-            inputs[name] = ArtifactEvidence("files", files={path.name: "fixture"})
-        check = SDLC_CHECKS["quality-gate"]
-        context = CheckContext(self.root, inputs, {"quality-gate-evidence": (output,)})
-        stale = self.root / "security-review-result.json"
-        stale.write_text(json.dumps({"passed": True, "revision": "b" * 40}))
-        self.assertFalse(check(context).passed)
-        self.assertFalse(output.exists())
-        stale.write_text(json.dumps({"passed": True, "revision": revision}))
-        self.assertTrue(check(context).passed)
-        self.assertEqual(json.loads(output.read_text())["revision"], revision)
-
     def cli(self, *args):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -391,8 +380,12 @@ class OrchestrationTests(unittest.TestCase):
             "specifications": files("spec.md"), "acceptance-criteria": files("criteria.md"),
         }))
         (self.root / "request.md").touch()
-        for name in ("proposal.md", "spec.md", "criteria.md"):
-            (self.root / name).touch()
+        def execute(request):
+            for name in ("proposal.md", "spec.md", "criteria.md"):
+                (request.cwd / name).write_text(name)
+            return self.adapter.execute.return_value
+
+        self.adapter.execute.side_effect = execute
         project = ("--project-root", str(self.root))
         with patch("harness.opencode.OpenCodeAdapter", return_value=self.adapter) as factory:
             status, run_id = self.cli("run", "create", *project, "--artifact-map", str(manifest))

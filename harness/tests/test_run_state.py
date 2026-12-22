@@ -35,6 +35,8 @@ with RunStore(Path(sys.argv[1])).execution(sys.argv[2]) as execution:
         os._exit(0)
     print(attempt_id, flush=True)
     sys.stdin.readline()
+    for name in ("proposal", "spec", "criteria"):
+        (Path(sys.argv[1]) / "docs" / f"{name}.md").write_text("Produced " + name)
     execution.finish(StageStatus.SUCCEEDED, {})
     print("committed", flush=True)
     sys.stdin.readline()
@@ -268,6 +270,8 @@ class RunStateTests(unittest.TestCase):
                     self.fail("second run acquired the same project lock")
             with other.execution(isolated.id) as execution:
                 execution.start("requirements")
+                for name in ("proposal", "spec", "criteria"):
+                    (other.project_root / "docs" / f"{name}.md").write_text("Isolated run " + name)
                 execution.finish(StageStatus.SUCCEEDED, {})
             process.stdin.write("\n")
             process.stdin.flush()
@@ -280,6 +284,8 @@ class RunStateTests(unittest.TestCase):
             self.assertEqual(process.wait(timeout=5), 0)
         with alias_store.execution(second.id) as execution:
             execution.start("requirements")
+            for name in ("proposal", "spec", "criteria"):
+                (self.root / "docs" / f"{name}.md").write_text("Second run " + name)
             execution.finish(StageStatus.SUCCEEDED, {})
 
     def test_crash_releases_lock_but_blocks_every_run_until_resolution(self):
@@ -302,6 +308,8 @@ class RunStateTests(unittest.TestCase):
                 first.id, "requirements", attempt_id="wrong", operator="reviewer",
                 prior_work_stopped=True, evidence={"proposal": "proposal.md"},
             )
+        for name in ("proposal", "spec", "criteria"):
+            (self.root / "docs" / f"{name}.md").write_text("Recovered " + name)
         artifacts = {
             name: asdict(capture_files(self.root, name, (self.root / first.artifact_mapping[name]["paths"][0],)))
             for name in first.plan[0].outputs
