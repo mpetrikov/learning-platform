@@ -1,16 +1,17 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
-from harness.artifacts import capture_files
+from harness.artifacts import capture_files, publish_file
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
@@ -33,12 +34,12 @@ class ApprovalTests(unittest.TestCase):
         self.original = self.root / "original.md"
         self.original.write_text("Reviewed original", encoding="utf-8")
 
-    def create(self):
+    def create(self, receipt_paths=("records/decision.json",)):
         return self.store.create(plan(
             stage("review-gate", "approval", inputs=("design",), outputs=("decision",)),
             stage("implementation", inputs=("decision",), dependencies=("review-gate",)),
             stage("later", dependencies=("implementation",)),
-        ), artifact_mapping={"design": files("original.md"), "decision": files("records/decision.json")})
+        ), artifact_mapping={"design": files("original.md"), "decision": files(*receipt_paths)})
 
     def cli(self, *args):
         stdout = io.StringIO()
@@ -119,8 +120,68 @@ class ApprovalTests(unittest.TestCase):
         self.adapter.execute.assert_called_once()
         self.original.write_text("Revised after implementation", encoding="utf-8")
         fresh = inspect_approval(self.store, run.id, "review-gate")
-        with self.assertRaisesRegex(RunStateError, "affects completed work"):
+        with self.assertRaisesRegex(RunStateError, "already started"):
             decide_approval(self.store, run.id, "review-gate", approved=True, review_id=fresh.review_id)
+
+    def test_observed_staleness_survives_restart_and_restored_bytes(self):
+        run = self.create()
+        original = self.original.read_bytes()
+        review = inspect_approval(self.store, run.id, "review-gate")
+        decision = decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        approved = self.store.inspect(run.id)
+        self.original.write_bytes(b"Revised evidence")
+        self.assertIn("has changed", inspect_approval(self.store, run.id, "review-gate").stale_reason)
+        self.assertEqual(self.store.inspect(run.id), approved)
+        with self.assertRaisesRegex(RunStateError, "review has changed"):
+            decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+
+        self.original.write_bytes(original)
+        store = RunStore(self.root)
+        runner = SequentialOrchestrator(store, self.adapter)
+        self.assertIn("is stale", runner.advance(run.id).diagnostics)
+        self.adapter.execute.assert_not_called()
+        stale = inspect_approval(store, run.id, "review-gate")
+        self.assertEqual(stale.review_id, review.review_id)
+        self.assertIsNotNone(stale.stale_reason)
+        invalidation = store.inspect(run.id).stages["review-gate"].evidence["approval_invalidation"]
+        self.assertEqual(invalidation["review_id"], review.review_id)
+        self.assertEqual(invalidation["operator"], self.operator)
+        self.assertIsNotNone(datetime.fromisoformat(invalidation["recorded_at"]).tzinfo)
+        decide_approval(store, run.id, "review-gate", approved=True, review_id=stale.review_id)
+        saved = store.inspect(run.id).stages["review-gate"].evidence
+        self.assertEqual(saved["approval_history"], [{
+            **approved.stages["review-gate"].evidence, "approval_invalidation": invalidation,
+        }])
+        self.assertEqual(saved["approval_history"][0]["approval"], decision)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+
+    def test_started_direct_and_indirect_work_freezes_the_decision(self):
+        run = self.create()
+        review = inspect_approval(self.store, run.id, "review-gate")
+        decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        runner = SequentialOrchestrator(self.store, self.adapter)
+        for stage_id in ("implementation", "later"):
+            result = runner.advance(run.id)
+            self.assertEqual((result.status, result.stage_id), (AdvanceStatus.COMPLETED, stage_id))
+            saved = self.store.inspect(run.id)
+            for replacement in (False, True):
+                with self.subTest(stage=stage_id, approved=replacement):
+                    with self.assertRaisesRegex(RunStateError, "already started"):
+                        decide_approval(self.store, run.id, "review-gate", approved=replacement, review_id=review.review_id)
+                    self.assertEqual(RunStore(self.root).inspect(run.id), saved)
+
+    def test_fresh_decision_before_dependents_preserves_prior_record(self):
+        run = self.create()
+        review = inspect_approval(self.store, run.id, "review-gate")
+        decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        original = self.store.inspect(run.id).stages["review-gate"].evidence
+        rejection = decide_approval(self.store, run.id, "review-gate", approved=False, review_id=review.review_id)
+        saved = RunStore(self.root).inspect(run.id).stages["review-gate"]
+        self.assertIs(saved.status, StageStatus.REJECTED)
+        self.assertEqual(saved.evidence["approval"], rejection)
+        self.assertEqual(saved.evidence["approval_history"], [original])
+        self.assertIs(SequentialOrchestrator(self.store, self.adapter).advance(run.id).status, AdvanceStatus.BLOCKED)
+        self.adapter.execute.assert_not_called()
 
     def test_decision_cannot_overwrite_an_existing_file(self):
         run = self.create()
@@ -131,7 +192,95 @@ class ApprovalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already contains different content"):
             decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
         self.assertEqual(receipt.read_text(encoding="utf-8"), "existing content")
-        self.assertEqual(self.store.inspect(run.id), run)
+        pending = inspect_approval(self.store, run.id, "review-gate").pending_decision
+        self.assertEqual(pending["review_id"], review.review_id)
+        self.assertIs(self.store.inspect(run.id).stages["review-gate"].status, StageStatus.PENDING)
+
+    def test_interrupted_receipt_publication_reuses_complete_receipts_and_preserves_conflicts(self):
+        first, second = "records/decision.json", "records/copy.json"
+        run = self.create((first, second))
+        review = inspect_approval(self.store, run.id, "review-gate")
+        link = os.link
+
+        def interrupt(source, target):
+            if target == self.root / second:
+                raise KeyboardInterrupt
+            link(source, target)
+
+        with patch("harness.artifacts.os.link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        store = RunStore(self.root)
+        pending = store.inspect(run.id).stages["review-gate"].evidence["pending_approval"]
+        self.assertEqual((self.root / first).read_bytes(), pending["receipt"].encode())
+        self.assertFalse((self.root / second).exists())
+        self.assertEqual(sorted(path.name for path in (self.root / "records").iterdir()), ["decision.json"])
+        runner = SequentialOrchestrator(store, self.adapter)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.WAITING_APPROVAL)
+        self.assertEqual(inspect_approval(store, run.id, "review-gate").pending_decision, pending["approval"])
+        with self.assertRaisesRegex(RunStateError, "pending decision"):
+            decide_approval(store, run.id, "review-gate", approved=False, review_id=review.review_id)
+
+        conflict = self.root / second
+        conflict.write_bytes(b"Other content")
+        with self.assertRaisesRegex(ValueError, "already contains different content"):
+            decide_approval(store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        self.assertEqual(conflict.read_bytes(), b"Other content")
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.WAITING_APPROVAL)
+        conflict.rename(conflict.with_suffix(".old"))
+        original_inode = (self.root / first).stat().st_ino
+        decision = decide_approval(store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        self.assertEqual(decision, pending["approval"])
+        self.assertEqual((self.root / first).stat().st_ino, original_inode)
+        self.assertEqual(conflict.read_bytes(), pending["receipt"].encode())
+        self.adapter.execute.assert_not_called()
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+
+    def test_failed_final_sqlite_commit_keeps_decision_pending_until_explicit_reconciliation(self):
+        run = self.create()
+        review = inspect_approval(self.store, run.id, "review-gate")
+        with closing(sqlite3.connect(self.store.database_path)) as reader:
+            def hold_read_lock(path, content):
+                publish_file(path, content)
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM stages").fetchall()
+
+            with patch("harness.run_state.publish_file", side_effect=hold_read_lock):
+                with self.assertRaisesRegex(RunStateError, "database is locked"):
+                    decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        receipt = self.root / "records/decision.json"
+        self.assertTrue(receipt.is_file())
+        store = RunStore(self.root)
+        pending = inspect_approval(store, run.id, "review-gate").pending_decision
+        self.assertIsNotNone(pending)
+        runner = SequentialOrchestrator(store, self.adapter)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.WAITING_APPROVAL)
+        original = self.original.read_bytes()
+        self.original.write_bytes(b"Drift before reconciliation")
+        with self.assertRaisesRegex(RunStateError, "review has changed"):
+            decide_approval(store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        self.original.write_bytes(original)
+        self.assertEqual(decide_approval(store, run.id, "review-gate", approved=True, review_id=review.review_id), pending)
+        self.adapter.execute.assert_not_called()
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+
+    def test_pending_replacement_blocks_even_while_the_previous_decision_is_saved(self):
+        run = self.create()
+        review = inspect_approval(self.store, run.id, "review-gate")
+        original = decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        with patch("harness.run_state.publish_file", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        store = RunStore(self.root)
+        saved = store.inspect(run.id).stages["review-gate"]
+        self.assertEqual(saved.evidence["approval"], original)
+        self.assertIs(saved.status, StageStatus.SUCCEEDED)
+        runner = SequentialOrchestrator(store, self.adapter)
+        blocked = runner.advance(run.id)
+        self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
+        self.assertIn("pending decision", blocked.diagnostics)
+        reconciled = decide_approval(store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        self.assertEqual(reconciled, saved.evidence["pending_approval"]["approval"])
+        self.adapter.execute.assert_not_called()
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
 
     def test_decision_uses_project_lock_and_inspection_still_works(self):
         run = self.create()
@@ -233,6 +382,11 @@ class ApprovalTests(unittest.TestCase):
                     self.assertIs(result.status, AdvanceStatus.WAITING_APPROVAL)
                     review = inspect_approval(store, run.id, item.id)
                     self.assertEqual(result.approval, review)
+                    if item.id == "release-approval":
+                        self.assertEqual(set(review.inputs), {
+                            "integrated-revision", "quality-gate-evidence", "verified-release-candidate", "release-notes",
+                        })
+                        self.assertEqual(review.inputs["integrated-revision"].revision, integrated)
                     decide_approval(store, run.id, item.id, approved=True, review_id=review.review_id)
                     reviewed.append(item.id)
                 else:

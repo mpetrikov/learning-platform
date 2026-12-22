@@ -207,8 +207,8 @@
       "id": "release-approval",
       "type": "approval",
       "applies_when_any": [],
-      "dependencies": ["release"],
-      "required_artifacts": ["verified-release-candidate", "release-notes"],
+      "dependencies": ["release", "integration", "quality-gate"],
+      "required_artifacts": ["verified-release-candidate", "release-notes", "integrated-revision", "quality-gate-evidence"],
       "outputs": ["release-decision"],
       "modifies_source": false
     }

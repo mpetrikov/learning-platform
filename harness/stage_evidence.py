@@ -46,7 +46,9 @@ def _input_evidence(run: RunSnapshot, artifact: str) -> dict | None:
     return None
 
 
-def resolve_inputs(run: RunSnapshot, stage: PlannedStage, git: GitRevisions) -> dict[str, ArtifactEvidence]:
+def resolve_inputs(
+    run: RunSnapshot, stage: PlannedStage, git: GitRevisions, *, check_checkout: bool = True,
+) -> dict[str, ArtifactEvidence]:
     if REPORTS.intersection(stage.required_artifacts):
         verify_report_bindings(run)
     inputs = {}
@@ -63,7 +65,8 @@ def resolve_inputs(run: RunSnapshot, stage: PlannedStage, git: GitRevisions) -> 
         if saved is not None and saved != asdict(current):
             raise ArtifactError(f"Artifact {name!r} differs from its saved evidence")
         inputs[name] = current
-    _verify_review_revision(run, inputs, git)
+    if check_checkout:
+        _verify_review_revision(run, inputs, git)
     integrated = inputs.get("integrated-revision")
     for name in sorted(REPORTS.intersection(inputs)):
         saved_report_passed(run, name, inputs[name], integrated.revision if integrated else None)
@@ -159,7 +162,7 @@ def prepare_outputs(
                     starting[name].update(capture_files(run.project_root, name, (path,)).files)
                 else:
                     starting[name][relative] = None
-    if stage.kind == "deterministic_gate":
+    if stage.kind in ("deterministic_gate", "approval"):
         originals = tuple(run.project_root / path for item in inputs.values() for path in (item.files or {}))
         require_distinct_files(paths, protected=originals)
     return paths, starting
@@ -170,7 +173,9 @@ def completion_evidence(
     *, check_checkout: bool = True,
 ) -> dict[str, dict]:
     git = GitRevisions(run.project_root)
-    current_inputs = {name: asdict(item) for name, item in resolve_inputs(run, stage, git).items()}
+    current_inputs = {
+        name: asdict(item) for name, item in resolve_inputs(run, stage, git, check_checkout=check_checkout).items()
+    }
     if current_inputs != started_inputs:
         raise ArtifactError(f"Inputs for {stage.id!r} changed after the attempt started")
     outputs = capture_outputs(run, stage, revisions, git)

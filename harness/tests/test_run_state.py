@@ -185,7 +185,7 @@ class RunStateTests(unittest.TestCase):
                 execution.start("architecture")
             with self.assertRaisesRegex(RunStateError, "next in run"):
                 execution.record_approval("requirements-approval", approved=True, operator="reviewer",
-                                          review_id="test", inputs={}, artifacts={})
+                                          review_id="test")
         self.assertEqual(self.store.inspect(run.id), run)
         with self.store.execution(run.id) as execution:
             execution.start("requirements")
@@ -198,7 +198,7 @@ class RunStateTests(unittest.TestCase):
                     execution.start(stage_id)
             with self.assertRaisesRegex(RunStateError, "next in run"):
                 execution.record_approval("requirements-approval", approved=True, operator="reviewer",
-                                          review_id="test", inputs={}, artifacts={})
+                                          review_id="test")
         self.assertEqual(restarted.inspect(run.id), terminal)
 
     def test_reopen_rejects_contradictory_history_without_writing_state(self):

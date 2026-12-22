@@ -10,12 +10,17 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions
+from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_file
 from .planning import Plan
 from .workflow import STAGE_TYPES
+
+if TYPE_CHECKING:
+    from .approval_evidence import ApprovalReview
 
 if os.name == "posix":
     import fcntl
@@ -174,6 +179,67 @@ def _validate_artifact_records(value: object, names: tuple[str, ...]) -> dict[st
     return records
 
 
+def _validate_approval_evidence(run_id: str, stage: PlannedStage, evidence: dict, decision: str) -> None:
+    from .approval_evidence import receipt_content, review_id
+
+    inputs = _validate_artifact_records(evidence["inputs"], stage.required_artifacts)
+    approval = _object(evidence["approval"])
+    if (
+        approval.get("decision") != decision
+        or not isinstance(approval.get("operator"), str) or not approval["operator"].strip()
+        or not isinstance(approval.get("recorded_at"), str)
+        or datetime.fromisoformat(approval["recorded_at"]).tzinfo is None
+        or approval.get("review_id") != review_id(run_id, stage.id, inputs)
+    ):
+        raise ValueError("invalid approval decision")
+    artifacts = _validate_artifact_records(evidence["artifacts"], stage.outputs if decision == "approve" else ())
+    if artifacts:
+        content = receipt_content(run_id, stage.id, approval["review_id"], inputs, approval["operator"])
+        digest = sha256(content.encode()).hexdigest()
+        if any(artifact["kind"] != "files" or set(artifact["files"].values()) != {digest}
+               for artifact in artifacts.values()):
+            raise ValueError("approval receipt evidence differs from its decision")
+    if "approval_invalidation" in evidence:
+        invalidation = _object(evidence["approval_invalidation"])
+        if (
+            decision != "approve" or invalidation.get("review_id") != approval["review_id"]
+            or not isinstance(invalidation.get("reason"), str) or not invalidation["reason"]
+            or not isinstance(invalidation.get("operator"), str) or not invalidation["operator"].strip()
+            or not isinstance(invalidation.get("recorded_at"), str)
+            or datetime.fromisoformat(invalidation["recorded_at"]).tzinfo is None
+        ):
+            raise ValueError("invalid approval invalidation")
+
+
+def _validate_approval_record(run_id: str, stage: PlannedStage, record: StageRecord) -> None:
+    from .approval_evidence import receipt_content
+
+    saved = record.evidence
+    if record.attempt_id is not None or record.resolution is not None:
+        raise ValueError("approval stage has agent attempt data")
+    if record.status is StageStatus.PENDING:
+        if record.started_order is not None or saved.keys() - {"pending_approval"}:
+            raise ValueError("pending approval has an effective decision")
+    elif record.status in (StageStatus.SUCCEEDED, StageStatus.REJECTED):
+        _validate_approval_evidence(run_id, stage, saved, "approve" if record.status is StageStatus.SUCCEEDED else "reject")
+        history = saved.get("approval_history", [])
+        if not isinstance(history, list):
+            raise ValueError("invalid approval history")
+        for prior in history:
+            _validate_approval_evidence(run_id, stage, _object(prior), "approve")
+    else:
+        raise ValueError("invalid approval stage status")
+    if "pending_approval" in saved:
+        pending = _object(saved["pending_approval"])
+        if record.status is StageStatus.REJECTED or set(pending) != {"approval", "inputs", "artifacts", "receipt"}:
+            raise ValueError("invalid pending approval")
+        _validate_approval_evidence(run_id, stage, pending, "approve")
+        approval = pending["approval"]
+        receipt = receipt_content(run_id, stage.id, approval["review_id"], pending["inputs"], approval["operator"])
+        if pending["receipt"] != receipt:
+            raise ValueError("pending approval receipt differs from its decision")
+
+
 def _gate_pass(value: object, stage: PlannedStage, attempt_id: str) -> dict[str, object]:
     if value is None:
         raise ValueError("No trusted passing result was recorded for this attempt")
@@ -201,14 +267,90 @@ def _output_revisions(artifacts: Mapping[str, dict]) -> dict[str, str]:
     return {name: item["revision"] for name, item in artifacts.items() if item["kind"] == "revision"}
 
 
-def _verify_gates(db: sqlite3.Connection, run: RunSnapshot, stage: PlannedStage | None) -> None:
+def _save_stage(db: sqlite3.Connection, run: RunSnapshot, stage_id: str, record: StageRecord) -> None:
+    with db:
+        db.execute(
+            "UPDATE stages SET status = ?, started_order = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
+            (record.status, record.started_order, _dumps(record.evidence), run.id, stage_id),
+        )
+    run.stages[stage_id] = record
+
+
+def operator_identity() -> str:
+    from pwd import getpwuid
+
+    uid = os.geteuid()
+    try:
+        return getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def _invalidation(reason: str) -> dict[str, str]:
+    return {"reason": reason, "recorded_at": datetime.now(timezone.utc).isoformat()}
+
+
+def _approval_staleness(
+    db: sqlite3.Connection | None, run: RunSnapshot, stage: PlannedStage,
+    review: "ApprovalReview | None" = None, error: ArtifactError | None = None,
+) -> str | None:
+    from .stage_evidence import capture_outputs
+
+    record = run.stages[stage.id]
+    if record.status is not StageStatus.SUCCEEDED:
+        return None
+    saved = record.evidence
+    if "approval_invalidation" in saved:
+        return saved["approval_invalidation"]["reason"]
+    try:
+        if error is not None:
+            raise error
+        assert review is not None
+        if saved["approval"]["review_id"] != review.review_id or saved["inputs"] != {
+            name: asdict(item) for name, item in review.inputs.items()
+        }:
+            raise ArtifactError("reviewed evidence has changed")
+        if saved["artifacts"] != capture_outputs(run, stage, {}, GitRevisions(run.project_root)):
+            raise ArtifactError("the decision artifact has changed")
+    except ArtifactError as exc:
+        reason = str(exc)
+        if db is not None:
+            invalidation = {
+                **_invalidation(reason), "review_id": saved["approval"]["review_id"], "operator": operator_identity(),
+            }
+            _save_stage(db, run, stage.id, replace(record, evidence={**saved, "approval_invalidation": invalidation}))
+        return reason
+    return None
+
+
+def _verify_gates(db: sqlite3.Connection | None, run: RunSnapshot, stage: PlannedStage | None) -> None:
+    from .approval_evidence import build_review
+
+    failures: dict[str, ArtifactError] = {}
     for gate in run.prerequisites(stage):
         record = run.stages[gate.id]
-        if gate.kind != "deterministic_gate" or record.status is not StageStatus.SUCCEEDED:
+        if record.status is not StageStatus.SUCCEEDED:
             continue
         saved = record.evidence
+        if gate.kind == "approval":
+            error = next((failures[item.id] for item in run.prerequisites(gate) if item.id in failures), None)
+            review = None
+            if error is None:
+                try:
+                    review = build_review(run, gate)
+                except ArtifactError as exc:
+                    error = exc
+            reason = _approval_staleness(db, run, gate, review, error)
+            if reason is not None:
+                failures[gate.id] = ArtifactError(f"Approval {gate.id!r} is stale: {reason}")
+            elif "pending_approval" in saved:
+                failures[gate.id] = ArtifactError(f"Approval {gate.id!r} has a pending decision")
+            continue
+        if gate.kind != "deterministic_gate":
+            continue
         if "gate_invalidation" in saved:
-            raise ArtifactError(f"Gate {gate.id!r} is stale: {saved['gate_invalidation']['reason']}")
+            failures[gate.id] = ArtifactError(f"Gate {gate.id!r} is stale: {saved['gate_invalidation']['reason']}")
+            continue
         try:
             assert record.attempt_id is not None
             _verify_completion(
@@ -216,16 +358,28 @@ def _verify_gates(db: sqlite3.Connection, run: RunSnapshot, stage: PlannedStage 
                 check_checkout=False,
             )
         except ArtifactError as exc:
-            invalidated = {**saved, "gate_invalidation": {
-                "reason": str(exc), "recorded_at": datetime.now(timezone.utc).isoformat(),
-            }}
-            with db:
-                db.execute(
-                    "UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = ?",
-                    (_dumps(invalidated), run.id, gate.id),
-                )
-            run.stages[gate.id] = replace(record, evidence=invalidated)
-            raise ArtifactError(f"Gate {gate.id!r} is stale: {exc}") from exc
+            if db is not None:
+                invalidated = {**saved, "gate_invalidation": _invalidation(str(exc))}
+                _save_stage(db, run, gate.id, replace(record, evidence=invalidated))
+            failures[gate.id] = ArtifactError(f"Gate {gate.id!r} is stale: {exc}")
+    if failures:
+        raise next(iter(failures.values()))
+
+
+def review_approval(
+    run: RunSnapshot, stage: PlannedStage, db: sqlite3.Connection | None = None,
+) -> "ApprovalReview":
+    from .approval_evidence import build_review
+
+    try:
+        _verify_gates(db, run, stage)
+        review = build_review(run, stage)
+    except ArtifactError as exc:
+        _approval_staleness(db, run, stage, error=exc)
+        raise
+    reason = _approval_staleness(db, run, stage, review)
+    pending = run.stages[stage.id].evidence.get("pending_approval")
+    return replace(review, stale_reason=reason, pending_decision=pending["approval"] if pending else None)
 
 
 def _read_plan(value: str) -> tuple[tuple[PlannedStage, ...], tuple[str, ...]]:
@@ -396,6 +550,11 @@ class RunStore:
             started_order = record["started_order"]
             evidence = _object(_loads(record["evidence"]))
             resolution = _object(_loads(record["resolution"])) if record["resolution"] is not None else None
+            if stage.kind == "approval":
+                approval = StageRecord(status, attempt_id, evidence, resolution, started_order)
+                _validate_approval_record(row["id"], stage, approval)
+                stages[stage.id] = approval
+                continue
             if status is StageStatus.PENDING:
                 if started_order is not None or attempt_id is not None or evidence or resolution is not None:
                     raise ValueError("pending stage has attempt data")
@@ -411,21 +570,6 @@ class RunStore:
                     or datetime.fromisoformat(invalidation["recorded_at"]).tzinfo is None
                 ):
                     raise ValueError("invalid deterministic gate invalidation")
-            if stage.kind == "approval":
-                decision = _object(evidence["approval"])
-                if (
-                    status not in (StageStatus.SUCCEEDED, StageStatus.REJECTED)
-                    or attempt_id is not None or resolution is not None
-                    or decision.get("decision") != ("approve" if status is StageStatus.SUCCEEDED else "reject")
-                    or not isinstance(decision.get("operator"), str) or not decision["operator"].strip()
-                    or not isinstance(decision.get("recorded_at"), str)
-                    or datetime.fromisoformat(decision["recorded_at"]).tzinfo is None
-                    or not isinstance(decision.get("review_id"), str) or not decision["review_id"]
-                ):
-                    raise ValueError("invalid approval decision")
-                _validate_artifact_records(evidence["artifacts"], stage.outputs if status is StageStatus.SUCCEEDED else ())
-                stages[stage.id] = StageRecord(status, None, evidence, started_order=started_order)
-                continue
             if not attempt_id or status is StageStatus.REJECTED:
                 raise ValueError("attempted stage is missing its attempt ID")
             if "starting_outputs" in evidence:
@@ -477,10 +621,20 @@ class RunStore:
                 not prior_succeeded or record.started_order != order
             ):
                 raise ValueError(f"invalid execution order for stage {stage.id!r}")
+            if "pending_approval" in record.evidence and not prior_succeeded:
+                raise ValueError(f"invalid pending decision order for stage {stage.id!r}")
             prior_succeeded = prior_succeeded and record.status is StageStatus.SUCCEEDED
-        return RunSnapshot(
+        run = RunSnapshot(
             row["id"], self.project_root, plan, skipped, mapping, refs, stages, bool(row["stopped"]),
         )
+        pending = {stage.id for stage in plan if "pending_approval" in stages[stage.id].evidence}
+        if pending:
+            for stage in plan:
+                record = stages[stage.id]
+                if record.status is not StageStatus.PENDING or stage.id in pending:
+                    if any(item.id in pending for item in run.prerequisites(stage)):
+                        raise ValueError(f"stage {stage.id!r} started with a pending approval")
+        return run
 
     def _run(self, db: sqlite3.Connection, run_id: str) -> RunSnapshot:
         row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -630,50 +784,86 @@ class RunExecution:
     def verify_gates(self, stage: PlannedStage | None) -> None:
         _verify_gates(self._db, self.snapshot, stage)
 
-    def require_approval(self, stage_id: str, *, approved: bool) -> PlannedStage:
+    def _require_approval(self, stage: PlannedStage, *, approved: bool) -> None:
+        stage_id = stage.id
         if self._stage is not None or self._finished:
             raise RunStateError("This execution already recorded a transition")
-        stage = next((item for item in self.snapshot.plan if item.id == stage_id and item.kind == "approval"), None)
-        if stage is None:
-            raise RunStateError(f"Stage {stage_id!r} is unavailable for an approval decision")
-        self.verify_gates(stage)
         status = self.snapshot.stages[stage_id].status
         if status is StageStatus.PENDING:
-            return self.snapshot.require_next_stage(stage_id, status)
+            self.snapshot.require_next_stage(stage_id, status)
+            return
         if status is not StageStatus.SUCCEEDED:
             raise RunStateError(f"Approval {stage_id!r} has already been rejected")
-        affected = {stage_id}
         for later in self.snapshot.plan[self.snapshot.plan.index(stage) + 1:]:
-            depends_on_gate = bool(affected.intersection(later.dependencies))
-            if depends_on_gate:
-                affected.add(later.id)
-            if (depends_on_gate or not approved) and self.snapshot.stages[later.id].status is not StageStatus.PENDING:
-                raise RunStateError(f"Approval {stage_id!r} affects completed work. Create a new run")
-        return stage
+            record = self.snapshot.stages[later.id]
+            if record.status is not StageStatus.PENDING or "pending_approval" in record.evidence:
+                if stage in self.snapshot.prerequisites(later) or not approved:
+                    raise RunStateError(f"Approval {stage_id!r} affects work that has already started. Create a new run")
+
+    def review_approval(self, stage: PlannedStage) -> "ApprovalReview":
+        return review_approval(self.snapshot, stage, self._db)
 
     def record_approval(
         self, stage_id: str, *, approved: bool, operator: str, review_id: str,
-        inputs: Mapping[str, object], artifacts: Mapping[str, object],
     ) -> dict[str, str]:
-        """Commit a human decision under the same lock used by advance."""
-        stage = self.require_approval(stage_id, approved=approved)
+        """Record or reconcile a decision under the project lock."""
+        from .approval_evidence import receipt_content, receipt_outputs
+        from .stage_evidence import capture_outputs
+
+        run = self.snapshot
+        stage = next((item for item in run.plan if item.id == stage_id and item.kind == "approval"), None)
+        if stage is None:
+            raise RunStateError(f"Stage {stage_id!r} is unavailable for an approval decision")
         if not operator.strip() or not review_id:
             raise RunStateError("Approval requires an operator and a review ID")
-        _validate_artifact_records(dict(inputs), stage.required_artifacts)
-        _validate_artifact_records(dict(artifacts), stage.outputs if approved else ())
+        if run.stages[stage_id].status is StageStatus.PENDING:
+            run.require_next_stage(stage_id, StageStatus.PENDING)
+        review = self.review_approval(stage)
+        self._require_approval(stage, approved=approved)
+        if review.review_id != review_id:
+            raise RunStateError(f"Approval {stage_id!r} review has changed. Inspect and review it again")
+
+        inputs = {name: asdict(item) for name, item in review.inputs.items()}
         decision = {
             "decision": "approve" if approved else "reject",
             "operator": operator,
             "review_id": review_id,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         }
-        evidence = _dumps({"approval": decision, "inputs": dict(inputs), "artifacts": dict(artifacts)})
+        record = run.stages[stage_id]
+        pending = record.evidence.get("pending_approval")
+        if pending is not None and (
+            not approved or pending["approval"]["operator"] != operator or pending["approval"]["review_id"] != review_id
+        ):
+            raise RunStateError(f"Approval {stage_id!r} has a pending decision. Use its original action and review ID")
+
+        artifacts = {}
+        if approved:
+            content = receipt_content(run.id, stage_id, review_id, inputs, operator)
+            paths, artifacts = receipt_outputs(run, stage, review, content)
+            if pending is None:
+                pending = {"approval": decision, "inputs": inputs, "artifacts": artifacts, "receipt": content}
+                _save_stage(self._db, run, stage_id, replace(record, evidence={**record.evidence, "pending_approval": pending}))
+            elif (pending["inputs"], pending["artifacts"], pending["receipt"]) != (inputs, artifacts, content):
+                raise ArtifactError(f"Approval {stage_id!r} pending evidence or receipt paths have changed")
+            decision = pending["approval"]
+            for files in paths.values():
+                for path in files:
+                    publish_file(path, pending["receipt"].encode())
+            if self.review_approval(stage).review_id != review_id:
+                raise ArtifactError(f"Approval {stage_id!r} review changed during publication")
+            if capture_outputs(run, stage, {}, GitRevisions(run.project_root)) != artifacts:
+                raise ArtifactError(f"Approval {stage_id!r} receipts changed during publication")
+
+        saved = run.stages[stage_id].evidence
+        history = list(saved.get("approval_history", []))
+        if "approval" in saved:
+            history.append({key: saved[key] for key in ("approval", "inputs", "artifacts", "approval_invalidation") if key in saved})
+        evidence = {"approval": decision, "inputs": inputs, "artifacts": artifacts}
+        if history:
+            evidence["approval_history"] = history
         status = StageStatus.SUCCEEDED if approved else StageStatus.REJECTED
-        with self._db:
-            self._db.execute(
-                "UPDATE stages SET status = ?, started_order = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
-                (status, self.snapshot.plan.index(stage) + 1, evidence, self.snapshot.id, stage_id),
-            )
+        _save_stage(self._db, run, stage_id, StageRecord(status, None, evidence, started_order=run.plan.index(stage) + 1))
         self._finished = True
         return decision
 

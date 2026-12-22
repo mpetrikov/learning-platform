@@ -38,10 +38,10 @@ Stages 4–7 need approval before implementation. The [Astra report](review-astr
 
 ## 6. Approval Lifecycle & Release Integrity
 
-- [ ] 6.1 **H4** — Bind release review and approval to the verified candidate commit and quality evidence. Test checkout or quality evidence drift during inspection, before recording approval, and after approval before run completion. Verify that the stable candidate still completes.
-- [ ] 6.2 **M1** — Record observed approval invalidation under the project lock. Test changed evidence, restart, and restoration of the original bytes. Assert that the dependent still waits for a fresh decision and that explicit approval of valid evidence can release eligible work.
-- [ ] 6.3 **M2** — Enforce decision transitions and preserve the decision history. Test that a later rejection or replacement after direct or indirect dependent work starts leaves the original decision intact. Verify that a permitted fresh decision before dependent work preserves the previous record.
-- [ ] 6.4 **L1** — Reconcile approval receipts from authoritative SQLite state using the shared publication helper. Test interruption during publication and failure of the final SQLite commit after receipts exist. Verify that pending state cannot release work, explicit reconciliation can finish a valid decision, and conflicting receipts are preserved.
+- [x] 6.1 **H4** — Bind release review and approval to the verified candidate commit and quality evidence. Test checkout or quality evidence drift during inspection, before recording approval, and after approval before run completion. Verify that the stable candidate still completes.
+- [x] 6.2 **M1** — Record observed approval invalidation under the project lock. Test changed evidence, restart, and restoration of the original bytes. Assert that the dependent still waits for a fresh decision and that explicit approval of valid evidence can release eligible work.
+- [x] 6.3 **M2** — Enforce decision transitions and preserve the decision history. Test that a later rejection or replacement after direct or indirect dependent work starts leaves the original decision intact. Verify that a permitted fresh decision before dependent work preserves the previous record.
+- [x] 6.4 **L1** — Reconcile approval receipts from authoritative SQLite state using the shared publication helper. Test interruption during publication and failure of the final SQLite commit after receipts exist. Verify that pending state cannot release work, explicit reconciliation can finish a valid decision, and conflicting receipts are preserved.
 
 ## 7. Operator & Agent Contracts
 

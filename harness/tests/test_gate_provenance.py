@@ -9,10 +9,10 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from harness.artifacts import capture_files, publish_file
+from harness.artifacts import ArtifactError, capture_files, publish_file
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
-from harness.orchestration import AdvanceStatus, SequentialOrchestrator
+from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
 from harness.run_state import RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
 
@@ -150,7 +150,7 @@ class GateProvenanceTests(unittest.TestCase):
             message = json.loads(self.adapter.execute.call_args.args[0].prompt.split("\n\n", 1)[1])
             self.assertEqual(message["original_inputs"]["integrated-revision"], revision)
 
-    def create_quality_run(self, *, output="records/quality.json", bindings=None, indirect=False):
+    def create_quality_run(self, *, output="records/quality.json", bindings=None, indirect=False, approval=False):
         stages = [
             stage("integration", "deterministic_gate", inputs=("source-baseline",), outputs=("integrated-revision",)),
             *(stage(name, inputs=("integrated-revision",), outputs=(artifact,), dependencies=("integration",))
@@ -161,13 +161,20 @@ class GateProvenanceTests(unittest.TestCase):
         ]
         if indirect:
             stages.append(stage("prepare-release", dependencies=("quality-gate",)))
-        stages.append(stage("release", inputs=("test-results",), dependencies=(stages[-1].id,)))
+        release_outputs = ("verified-release-candidate", "release-notes") if approval else ()
+        stages.append(stage("release", inputs=("test-results",), dependencies=(stages[-1].id,), outputs=release_outputs))
         mapping = {
             "source-baseline": REVISION, "integrated-revision": REVISION,
             "quality-gate-evidence": files(output),
             **{artifact: files(f"records/{artifact}.json") for artifact in REPORT_STAGES.values()},
             **(bindings or {}),
         }
+        if approval:
+            stages.append(stage(
+                "release-approval", "approval", dependencies=("release", "integration", "quality-gate"),
+                inputs=(*release_outputs, "integrated-revision", "quality-gate-evidence"), outputs=("release-decision",),
+            ))
+            mapping.update({name: files(f"records/{name}") for name in (*release_outputs, "release-decision")})
         run = self.store.create(plan(*stages), artifact_mapping=mapping)
         self.completed(run, "integration")
         return run
@@ -188,6 +195,64 @@ class GateProvenanceTests(unittest.TestCase):
             self.adapter.execute.side_effect = lambda request: self.write_report(run, name, **overrides)
             self.completed(run, name)
         self.adapter.execute.side_effect = None
+
+    def test_release_review_decision_and_completion_block_checkout_or_quality_drift(self):
+        for approved in (False, True):
+            for drift, error in (
+                ("HEAD", "does not match the checked-out revision"),
+                ("dirty", "requires a clean Git checkout"),
+                ("report", "Gate 'quality-gate' is stale"),
+                ("quality", "Gate 'quality-gate' is stale"),
+            ):
+                with self.subTest(approved=approved, drift=drift):
+                    self.new_project()
+                    run = self.create_quality_run(approval=True)
+                    self.produce_reports(run)
+                    self.completed(run, "quality-gate")
+                    self.adapter.execute.side_effect = self.write_outputs
+                    self.completed(run, "release")
+                    gate = "release-approval"
+                    review = inspect_approval(self.store, run.id, gate)
+                    if approved:
+                        decide_approval(self.store, run.id, gate, approved=True, review_id=review.review_id)
+                        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
+                    self.adapter.execute.reset_mock()
+                    if drift == "HEAD":
+                        self.git("commit", "--allow-empty", "-qm", "Unreviewed clean commit")
+                    elif drift == "dirty":
+                        (self.root / "untracked").touch()
+                    else:
+                        filename = "security-review-result.json" if drift == "report" else "quality.json"
+                        path = self.root / "records" / filename
+                        original = path.read_bytes()
+                        path.write_bytes(b"Revised quality evidence")
+                    saved = self.store.inspect(run.id)
+                    with self.assertRaisesRegex(ArtifactError, error):
+                        inspect_approval(self.store, run.id, gate)
+                    self.assertEqual(self.store.inspect(run.id), saved)
+                    if approved:
+                        result = self.runner.advance(run.id)
+                        self.assertIs(result.status, AdvanceStatus.BLOCKED)
+                        self.assertIn(error, result.diagnostics)
+                        self.assertIn("approval_invalidation", self.store.inspect(run.id).stages[gate].evidence)
+                    else:
+                        with self.assertRaisesRegex(ArtifactError, error):
+                            decide_approval(self.store, run.id, gate, approved=True, review_id=review.review_id)
+                        self.assertIs(self.store.inspect(run.id).stages[gate].status, StageStatus.PENDING)
+                        self.assertFalse((self.root / "records/release-decision").exists())
+                    self.adapter.execute.assert_not_called()
+                    if drift == "HEAD":
+                        self.git("checkout", "-q", "--detach", self.baseline)
+                    elif drift == "dirty":
+                        (self.root / "untracked").unlink()
+                    else:
+                        path.write_bytes(original)
+                        self.assertIn("Gate 'quality-gate' is stale", self.runner.advance(run.id).diagnostics)
+                        continue
+                    if approved:
+                        self.assertIn("Approval 'release-approval' is stale", self.runner.advance(run.id).diagnostics)
+                    decide_approval(self.store, run.id, gate, approved=True, review_id=review.review_id)
+                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
 
     def test_report_aliases_are_rejected_before_dispatch(self):
         for alias in ("path", "symlink", "hard-link"):

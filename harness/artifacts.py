@@ -96,7 +96,17 @@ def require_distinct_files(bindings: Mapping[str, tuple[Path, ...]], *, protecte
 
 def publish_file(path: Path, content: bytes) -> None:
     """Publish complete bytes without replacing an existing file."""
+    def verify_existing() -> None:
+        if path.is_symlink() or not path.is_file():
+            raise ArtifactError(f"Publication path {path} is not a regular file")
+        with path.open("rb") as existing:
+            if existing.read(len(content) + 1) != content:
+                raise ArtifactError(f"Publication path {path} already contains different content")
+
     try:
+        if os.path.lexists(path):
+            verify_existing()
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".harness-", delete=False)
         temporary = Path(stream.name)
@@ -108,11 +118,7 @@ def publish_file(path: Path, content: bytes) -> None:
             try:
                 os.link(temporary, path)
             except FileExistsError:
-                if path.is_symlink() or not path.is_file():
-                    raise ArtifactError(f"Publication path {path} is not a regular file")
-                with path.open("rb") as existing:
-                    if existing.read(len(content) + 1) != content:
-                        raise ArtifactError(f"Publication path {path} already contains different content")
+                verify_existing()
         finally:
             temporary.unlink()
     except OSError as exc:
