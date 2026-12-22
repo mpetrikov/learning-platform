@@ -1,0 +1,436 @@
+"""Project-local state for supervised runs."""
+
+import json
+import os
+import sqlite3
+import stat
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from enum import StrEnum
+from pathlib import Path
+from uuid import uuid4
+
+from .planning import Plan
+from .workflow import STAGE_TYPES
+
+if os.name == "posix":
+    import fcntl
+
+
+SCHEMA_VERSION = 1
+_SCHEMA = {
+    "project": """CREATE TABLE project (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        root TEXT NOT NULL
+    ) STRICT""",
+    "runs": """CREATE TABLE runs (
+        id TEXT PRIMARY KEY NOT NULL,
+        plan TEXT NOT NULL,
+        artifact_mapping TEXT NOT NULL,
+        change_refs TEXT NOT NULL,
+        stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1))
+    ) STRICT""",
+    "stages": """CREATE TABLE stages (
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        stage_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempt_id TEXT,
+        evidence TEXT NOT NULL DEFAULT '{}',
+        resolution TEXT,
+        PRIMARY KEY (run_id, stage_id)
+    ) STRICT""",
+}
+
+
+class RunStateError(RuntimeError):
+    """The requested state operation cannot be performed safely."""
+
+
+class ProjectBusyError(RunStateError):
+    """Another process holds the project lock."""
+
+
+class InterruptedAttemptError(RunStateError):
+    """A project attempt has no confirmed outcome."""
+
+
+class StageStatus(StrEnum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    STOPPED = "stopped"
+
+
+@dataclass(frozen=True)
+class PlannedStage:
+    id: str
+    kind: str
+    role: str | None
+    dependencies: tuple[str, ...]
+    required_artifacts: tuple[str, ...]
+    outputs: tuple[str, ...]
+    modifies_source: bool
+
+
+@dataclass(frozen=True)
+class StageRecord:
+    status: StageStatus
+    attempt_id: str | None
+    evidence: dict[str, object]
+    resolution: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class RunSnapshot:
+    id: str
+    project_root: Path
+    plan: tuple[PlannedStage, ...]
+    skipped: tuple[str, ...]
+    artifact_mapping: dict[str, object]
+    change_refs: tuple[str, ...]
+    stages: dict[str, StageRecord]
+    stopped: bool
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise ValueError("expected a list of nonblank strings")
+    return tuple(value)
+
+
+def _object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def _dumps(value: object) -> str:
+    return json.dumps(value, allow_nan=False)
+
+
+def _loads(value: str) -> object:
+    decoded = json.loads(value)
+    _dumps(decoded)  # Reject nonfinite numbers accepted by the standard decoder.
+    return decoded
+
+
+def _read_plan(value: str) -> tuple[tuple[PlannedStage, ...], tuple[str, ...]]:
+    payload = _object(_loads(value))
+    items = payload["stages"]
+    if not isinstance(items, list):
+        raise ValueError("expected a list of planned stages")
+    stages = []
+    seen = set()
+    for item in items:
+        raw = _object(item)
+        stage_id, kind, role = raw["id"], raw["kind"], raw["role"]
+        if not isinstance(stage_id, str) or not stage_id.strip() or stage_id in seen:
+            raise ValueError("invalid or duplicate stage ID")
+        if not isinstance(kind, str) or kind not in STAGE_TYPES:
+            raise ValueError(f"invalid stage type for {stage_id}")
+        if kind == "agent":
+            if not isinstance(role, str) or not role.strip():
+                raise ValueError(f"missing role for {stage_id}")
+        elif role is not None:
+            raise ValueError(f"unexpected role for {stage_id}")
+        dependencies = _strings(raw["dependencies"])
+        modifies_source = raw["modifies_source"]
+        if not seen.issuperset(dependencies) or not isinstance(modifies_source, bool):
+            raise ValueError(f"invalid dependencies or source access for {stage_id}")
+        stages.append(PlannedStage(
+            stage_id, kind, role, dependencies, _strings(raw["required_artifacts"]),
+            _strings(raw["outputs"]), modifies_source,
+        ))
+        seen.add(stage_id)
+    skipped = _strings(payload["skipped"])
+    if seen.intersection(skipped) or len(set(skipped)) != len(skipped):
+        raise ValueError("invalid skipped stages")
+    return tuple(stages), skipped
+
+
+def _save_plan(plan: Plan) -> str:
+    if any(len(group) != 1 for group in plan.groups):
+        raise RunStateError("Run state requires a sequential plan")
+    ordered = tuple(stage for group in plan.groups for stage in group)
+    active = {stage.id for stage in ordered}
+    stages = []
+    for stage in ordered:
+        inputs = list(stage.required_artifacts)
+        for dependency, artifacts in stage.conditional_dependencies.items():
+            if dependency in active:
+                inputs.extend(artifacts)
+        stages.append(PlannedStage(
+            stage.id, stage.kind, stage.role, stage.dependencies_for(active),
+            tuple(dict.fromkeys(inputs)), stage.outputs, stage.modifies_source,
+        ))
+    encoded = _dumps({"stages": [asdict(stage) for stage in stages], "skipped": [s.id for s in plan.skipped]})
+    _read_plan(encoded)
+    return encoded
+
+
+class RunStore:
+    """Keep every run for one canonical project in a single SQLite database."""
+
+    def __init__(self, project_root: Path):
+        try:
+            self.project_root = Path(project_root).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise RunStateError(f"Invalid project root {project_root}: {exc}") from exc
+        if not self.project_root.is_dir():
+            raise RunStateError(f"Project root is not a directory: {self.project_root}")
+        self._directory = self.project_root / ".harness"
+        self.database_path = self._directory / "runs.sqlite3"
+        self._lock_path = self._directory / "project.lock"
+
+    def _check_path(self, path: Path, *, directory: bool = False) -> None:
+        mode = path.lstat().st_mode
+        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if not expected_type(mode) or (os.name == "posix" and mode & 0o077):
+            raise RunStateError(f"Expected a private {'directory' if directory else 'file'}: {path}")
+
+    @contextmanager
+    def _project_lock(self, *, create: bool = False) -> Iterator[None]:
+        if os.name != "posix":
+            raise RunStateError("Project locking requires a local POSIX filesystem")
+        try:
+            if create:
+                self._directory.mkdir(mode=0o700, exist_ok=True)
+            self._check_path(self._directory, directory=True)
+            fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except OSError as exc:
+            raise RunStateError(f"Cannot open project lock {self._lock_path}: {exc}") from exc
+        try:
+            mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(mode) or mode & 0o077:
+                raise RunStateError(f"Expected a private lock file: {self._lock_path}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ProjectBusyError(f"Project is busy: {self.project_root}") from exc
+            except OSError as exc:
+                raise RunStateError(f"Cannot lock project {self.project_root}: {exc}") from exc
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def _database(self, *, write: bool = False, create: bool = False) -> Iterator[sqlite3.Connection]:
+        with ExitStack() as resources:
+            try:
+                self._check_path(self._directory, directory=True)
+                new = create and not os.path.lexists(self.database_path)
+                if new:
+                    for suffix in ("-journal", "-wal", "-shm"):
+                        if os.path.lexists(f"{self.database_path}{suffix}"):
+                            raise RunStateError(f"Missing database with recovery files present: {self.database_path}")
+                    fd = os.open(self.database_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    os.close(fd)
+                self._check_path(self.database_path)
+                mode = "rw" if write else "ro"
+                uri = f"{self.database_path.as_uri()}?mode={mode}"
+                db = resources.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=0)))
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys = ON")
+                db.execute("BEGIN")
+                if new:
+                    for statement in _SCHEMA.values():
+                        db.execute(statement)
+                    db.execute("INSERT INTO project VALUES (1, ?)", (str(self.project_root),))
+                    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self._validate_database(db)
+                if write:
+                    db.commit()  # Keep external work outside SQLite transactions.
+            except (OSError, sqlite3.Error, ValueError, KeyError, RecursionError) as exc:
+                raise RunStateError(f"Cannot use state database {self.database_path}: {exc}") from exc
+            yield db
+
+    def _validate_database(self, db: sqlite3.Connection) -> None:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise ValueError(f"unsupported schema version {version}; expected {SCHEMA_VERSION}")
+        if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
+            raise ValueError("SQLite integrity check failed")
+        schema = dict(db.execute("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL"))
+        if schema != _SCHEMA or db.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("invalid run state schema or references")
+        root = db.execute("SELECT root FROM project WHERE singleton = 1").fetchone()
+        if root is None or root["root"] != str(self.project_root):
+            raise ValueError(f"state belongs to a different or missing project root; expected {self.project_root}")
+        in_progress = 0
+        for row in db.execute("SELECT * FROM runs"):
+            run = self._snapshot(db, row)
+            in_progress += sum(stage.status is StageStatus.IN_PROGRESS for stage in run.stages.values())
+        if in_progress > 1:
+            raise ValueError("more than one in-progress attempt in project state")
+
+    def _snapshot(self, db: sqlite3.Connection, row: sqlite3.Row) -> RunSnapshot:
+        plan, skipped = _read_plan(row["plan"])
+        mapping = _object(_loads(row["artifact_mapping"]))
+        refs = _strings(_loads(row["change_refs"]))
+        stages = {}
+        for record in db.execute("SELECT * FROM stages WHERE run_id = ?", (row["id"],)):
+            status = StageStatus(record["status"])
+            attempt_id = record["attempt_id"]
+            evidence = _object(_loads(record["evidence"]))
+            resolution = _object(_loads(record["resolution"])) if record["resolution"] is not None else None
+            if status is StageStatus.PENDING:
+                if attempt_id is not None or evidence or resolution is not None:
+                    raise ValueError("pending stage has attempt data")
+            elif not attempt_id:
+                raise ValueError("attempted stage is missing its attempt ID")
+            if status is StageStatus.IN_PROGRESS and (row["stopped"] or evidence or resolution is not None):
+                raise ValueError("invalid in-progress attempt")
+            if resolution is not None:
+                operator = resolution.get("operator")
+                recorded_at = resolution.get("recorded_at")
+                if (
+                    status not in (StageStatus.SUCCEEDED, StageStatus.STOPPED)
+                    or not isinstance(operator, str) or not operator.strip()
+                    or resolution.get("prior_work_stopped") is not True
+                    or not isinstance(recorded_at, str)
+                    or datetime.fromisoformat(recorded_at).tzinfo is None
+                ):
+                    raise ValueError("invalid interruption resolution")
+            if status is StageStatus.STOPPED and (resolution is None or evidence):
+                raise ValueError("invalid stopped attempt")
+            stages[record["stage_id"]] = StageRecord(status, attempt_id, evidence, resolution)
+        if not row["id"] or set(stages) != {stage.id for stage in plan}:
+            raise ValueError("stage records do not match the saved run")
+        if sum(stage.status is StageStatus.STOPPED for stage in stages.values()) != row["stopped"]:
+            raise ValueError("run status does not match its stopped attempt")
+        return RunSnapshot(
+            row["id"], self.project_root, plan, skipped, mapping, refs, stages, bool(row["stopped"]),
+        )
+
+    def _run(self, db: sqlite3.Connection, run_id: str) -> RunSnapshot:
+        row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise RunStateError(f"Unknown run {run_id!r} in project {self.project_root}")
+        return self._snapshot(db, row)
+
+    def create(
+        self, plan: Plan, *, artifact_mapping: Mapping[str, object], change_refs: Sequence[str] = (),
+    ) -> RunSnapshot:
+        encoded_plan = _save_plan(plan)
+        stages, _ = _read_plan(encoded_plan)
+        encoded_mapping = _dumps(dict(artifact_mapping))
+        refs = list(change_refs)
+        _strings(refs)
+        run_id = uuid4().hex
+        with self._project_lock(create=True), self._database(write=True, create=True) as db:
+            with db:
+                db.execute(
+                    "INSERT INTO runs (id, plan, artifact_mapping, change_refs) VALUES (?, ?, ?, ?)",
+                    (run_id, encoded_plan, encoded_mapping, _dumps(refs)),
+                )
+                db.executemany(
+                    "INSERT INTO stages (run_id, stage_id, status) VALUES (?, ?, ?)",
+                    [(run_id, stage.id, StageStatus.PENDING) for stage in stages],
+                )
+            return self._run(db, run_id)
+
+    def inspect(self, run_id: str) -> RunSnapshot:
+        with self._database() as db:
+            return self._run(db, run_id)
+
+    @contextmanager
+    def execution(self, run_id: str) -> Iterator["RunExecution"]:
+        """Hold the project lock while the caller checks and records one attempt."""
+        with self._project_lock(), self._database(write=True) as db:
+            run = self._run(db, run_id)
+            pending = db.execute(
+                "SELECT run_id, stage_id, attempt_id FROM stages WHERE status = ?",
+                (StageStatus.IN_PROGRESS,),
+            ).fetchone()
+            if pending:
+                raise InterruptedAttemptError(
+                    f"Project {self.project_root} has unresolved attempt {pending['attempt_id']} "
+                    f"for run {pending['run_id']}, stage {pending['stage_id']}"
+                )
+            if run.stopped:
+                raise RunStateError(f"Run {run_id} is stopped")
+            yield RunExecution(db, run)
+
+    def resolve_interrupted(
+        self,
+        run_id: str,
+        stage_id: str,
+        *,
+        attempt_id: str,
+        operator: str,
+        prior_work_stopped: bool,
+        evidence: Mapping[str, object] | None = None,
+        stop_run: bool = False,
+    ) -> RunSnapshot:
+        """Record verified completion or stop the run after operator review."""
+        if prior_work_stopped is not True or not isinstance(operator, str) or not operator.strip():
+            raise RunStateError("The operator must confirm that prior work has stopped")
+        if stop_run and evidence is not None:
+            raise RunStateError("Choose either verified completion or stopping the run")
+        if not stop_run and not evidence:
+            raise RunStateError("Verified completion requires evidence")
+        resolution = _dumps({
+            "operator": operator,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "prior_work_stopped": True,
+        })
+        encoded_evidence = _dumps(dict(evidence or {}))
+        with self._project_lock(), self._database(write=True) as db:
+            run = self._run(db, run_id)
+            stage = run.stages.get(stage_id)
+            if stage is None or stage.status is not StageStatus.IN_PROGRESS or stage.attempt_id != attempt_id:
+                raise RunStateError(f"No matching interrupted attempt for run {run_id}, stage {stage_id}")
+            status = StageStatus.STOPPED if stop_run else StageStatus.SUCCEEDED
+            with db:
+                db.execute(
+                    "UPDATE stages SET status = ?, evidence = ?, resolution = ? WHERE run_id = ? AND stage_id = ?",
+                    (status, encoded_evidence, resolution, run_id, stage_id),
+                )
+                if stop_run:
+                    db.execute("UPDATE runs SET stopped = 1 WHERE id = ?", (run_id,))
+            return self._run(db, run_id)
+
+
+class RunExecution:
+    """Record one attempt while the caller holds the project lock."""
+
+    def __init__(self, db: sqlite3.Connection, snapshot: RunSnapshot):
+        self._db = db
+        self.snapshot = snapshot
+        self._stage_id: str | None = None
+        self._finished = False
+
+    def start(self, stage_id: str) -> str:
+        if self._stage_id is not None:
+            raise RunStateError("This execution already started an attempt")
+        record = self.snapshot.stages.get(stage_id)
+        if record is None or record.status is not StageStatus.PENDING:
+            raise RunStateError(f"Stage {stage_id!r} is not pending in run {self.snapshot.id}")
+        if any(stage.id == stage_id and stage.kind == "approval" for stage in self.snapshot.plan):
+            raise RunStateError(f"Stage {stage_id!r} requires a human decision")
+        attempt_id = uuid4().hex
+        with self._db:
+            result = self._db.execute(
+                "UPDATE stages SET status = ?, attempt_id = ? WHERE run_id = ? AND stage_id = ? AND status = ?",
+                (StageStatus.IN_PROGRESS, attempt_id, self.snapshot.id, stage_id, StageStatus.PENDING),
+            )
+            if result.rowcount != 1:
+                raise RunStateError(f"Stage {stage_id!r} is not pending in run {self.snapshot.id}")
+        self._stage_id = stage_id
+        return attempt_id
+
+    def finish(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
+        if self._stage_id is None or self._finished:
+            raise RunStateError("This execution has no unfinished attempt")
+        if status not in (StageStatus.SUCCEEDED, StageStatus.FAILED, StageStatus.TIMED_OUT):
+            raise RunStateError(f"Invalid final attempt status: {status}")
+        with self._db:
+            self._db.execute(
+                "UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
+                (status, _dumps(dict(evidence)), self.snapshot.id, self._stage_id),
+            )
+        self._finished = True

@@ -10,5 +10,8 @@
 __pycache__/
 .venv/
 
+# Local harness state
+.harness/
+
 # Node.js
 node_modules/

@@ -19,7 +19,7 @@
 
 #### Minimal supervised OpenCode orchestration
 
-- [ ] Persistent execution state.
+- [x] Persistent execution state.
 - [ ] Sequential SDLC orchestrator.
 - [ ] Runtime approval gates.
 

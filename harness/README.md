@@ -20,6 +20,32 @@ Both modes show the ordered stages, execution groups, skipped stages with reason
 
 The command produces a plan only. It performs no agent or model calls, integration, tests, reviews, releases, or approval decisions.
 
+## Save and inspect execution state
+
+Use `RunStore` from Python on WSL or another POSIX system with a local filesystem. Give each run an explicit project root and a sequential plan. Open the same root and run ID to inspect progress from a later process.
+
+```python
+from pathlib import Path
+
+from harness.planning import build_plan
+from harness.run_state import RunStore
+from harness.workflow import load_workflow
+
+store = RunStore(Path("/path/to/project"))
+run = store.create(
+    build_plan(load_workflow(), "opencode", {"backend"}),
+    artifact_mapping={"proposal": {"kind": "files", "paths": ["docs/proposal.md"]}},
+    change_refs=("openspec/changes/my-change",),
+)
+print(run.id, store.inspect(run.id).stages)
+```
+
+The store saves runs in `.harness/runs.sqlite3`. Keep `.harness/` ignored in each target project and restrict access to the owner. A shared project lock covers mutations across run IDs. Inspection reads committed state without taking that lock. The store preserves the plan and mapping for later execution.
+
+An `in_progress` stage has no recorded outcome. If the original process ended, this state blocks new attempts in every run for the same project. Check that the previous work has stopped before calling `resolve_interrupted`. Supply the run, stage, and attempt IDs, the operator name, and `prior_work_stopped=True`. Pass verified output evidence to record completion, or pass `stop_run=True` to end the run. Neither inspection nor resolution dispatches work.
+
+The store reports unreadable, corrupt, or unsupported state with the database path. Keep the database and any sidecar files together for recovery. Use a verified backup or a compatible version to recover state before proceeding.
+
 ## Run one prompt from Python
 
 From the repository root, with OpenCode 1.19.6 installed and its provider
