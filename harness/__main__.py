@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .artifacts import ArtifactBinding
 from .checks import SDLC_CHECKS
-from .orchestration import AdvanceStatus, SequentialOrchestrator
+from .orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
 from .planning import MODES, Plan, build_plan
 from .run_state import RunStateError, RunStore
 from .workflow import SCOPE_FLAGS, load_workflow
@@ -37,6 +37,13 @@ def main(argv: list[str] | None = None) -> int:
     inspect = run_commands.add_parser("inspect", help="read saved run state")
     inspect.add_argument("--project-root", required=True, type=Path)
     inspect.add_argument("run_id")
+    inspect.add_argument("--gate", help="show the original evidence for an approval gate")
+    for action in ("approve", "reject"):
+        decision = run_commands.add_parser(action, help=f"{action} reviewed gate evidence")
+        decision.add_argument("--project-root", required=True, type=Path)
+        decision.add_argument("run_id")
+        decision.add_argument("stage_id")
+        decision.add_argument("--review-id", required=True)
     advance = run_commands.add_parser("advance", help="run at most one stage")
     advance.add_argument("--project-root", required=True, type=Path)
     advance.add_argument("run_id")
@@ -76,7 +83,14 @@ def _run_command(args: argparse.Namespace) -> int:
         print(run.id)
         return 0
     if args.run_command == "inspect":
-        print(json.dumps(asdict(store.inspect(args.run_id)), default=str, ensure_ascii=False, indent=2))
+        snapshot = inspect_approval(store, args.run_id, args.gate) if args.gate else store.inspect(args.run_id)
+        print(json.dumps(asdict(snapshot), default=str, ensure_ascii=False, indent=2))
+        return 0
+    if args.run_command in ("approve", "reject"):
+        decision = decide_approval(
+            store, args.run_id, args.stage_id, approved=args.run_command == "approve", review_id=args.review_id,
+        )
+        print(json.dumps(decision, ensure_ascii=False, indent=2))
         return 0
 
     from .opencode import OpenCodeAdapter

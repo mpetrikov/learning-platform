@@ -21,7 +21,7 @@
 
 - [x] Persistent execution state.
 - [x] Sequential SDLC orchestrator. Each explicit advance runs at most one stage and verifies original artifact evidence before continuing.
-- [ ] Runtime approval gates.
+- [x] Runtime approval gates. Operators review original evidence and record a decision before dependent stages can run.
 
 #### Follow-up work
 

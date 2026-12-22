@@ -14,7 +14,7 @@ python3 -m harness plan --mode herdr --frontend --backend --ui-design --security
 | `--ui-design` | UX/UI design and approval, frontend implementation, and design review. |
 | `--security-sensitive` | Security review. |
 
-Without scope flags, the plan includes the shared SDLC stages and uses the source baseline as the candidate for integration and verification. Requirements and architecture approval checkpoints are included in every plan so a human can record approval or determine that approval is inapplicable for an insignificant change. Release approval follows candidate verification.
+Without scope flags, the plan includes the shared SDLC stages and uses the source baseline as the candidate for integration and verification. Every run includes requirements and architecture approval. Release approval follows candidate verification.
 
 Both modes show the ordered stages, execution groups, skipped stages with reasons, and human approval gates. OpenCode groups contain one stage each. In Herdr, stages within a group can run together once earlier groups finish. Herdr schedules at most one source-modifying stage per group until worktree isolation is available.
 
@@ -48,14 +48,15 @@ The store reports unreadable, corrupt, or unsupported state with the database pa
 
 ## Advance a supervised OpenCode run
 
-Run these commands from the harness repository. Set `PROJECT` to the absolute path of one trusted project with OpenCode configured. Write `artifact-map.json` in that project. The following mapping is enough for the requirements stage. Each path is relative to the target project root.
+Run these commands from the harness repository. Set `PROJECT` to the absolute path of one trusted project with OpenCode configured. Write `artifact-map.json` in that project. The following mapping covers requirements and its approval gate. Each path is relative to the target project root.
 
 ```json
 {
   "change-request": {"kind": "files", "paths": ["request.md"]},
   "proposal": {"kind": "files", "paths": ["docs/proposal.md"]},
   "specifications": {"kind": "files", "paths": ["docs/specification.md"]},
-  "acceptance-criteria": {"kind": "files", "paths": ["docs/acceptance-criteria.md"]}
+  "acceptance-criteria": {"kind": "files", "paths": ["docs/acceptance-criteria.md"]},
+  "requirements-decision": {"kind": "files", "paths": ["records/requirements-decision.json"]}
 }
 ```
 
@@ -68,7 +69,20 @@ python3 -m harness run advance --project-root "$PROJECT" "$RUN_ID" --timeout 120
 
 Create saves the sequential plan and its bindings. Use the same scope flags as `plan` and repeat `--change-ref` to pass selected OpenSpec references to agents. A binding can point to several files. Missing or changed evidence blocks stages that need it. A successful agent call completes its stage only after the required outputs are verified. Inspect returns the saved status and evidence, including recorded backend results.
 
-Each `advance` runs at most one stage and prints a JSON outcome. `completed` and `run_complete` return exit code `0`. Other outcomes return `1`. The example's next advance stops at `requirements-approval` with `waiting_approval`. Recording decisions is the next milestone. Failures and timeouts stop the run from progressing. Interrupted attempts need the operator check described above before any run for that project can dispatch again.
+Each `advance` runs at most one stage and prints a JSON outcome. `completed` and `run_complete` return exit code `0`. Other outcomes return `1`. The example's next advance stops at `requirements-approval` with `waiting_approval` and shows the original evidence to review. Failures and timeouts stop the run from progressing. Interrupted attempts need the operator check described above before any run for that project can dispatch again.
+
+### Review and decide a gate
+
+Read the original files or Git revisions listed in the gate inspection. Copy its `review_id` after reviewing that evidence. Run `approve` or `reject` with that ID.
+
+```sh
+python3 -m harness run inspect --project-root "$PROJECT" "$RUN_ID" --gate requirements-approval
+python3 -m harness run approve --project-root "$PROJECT" "$RUN_ID" requirements-approval --review-id "$REVIEW_ID"
+```
+
+Both decision commands verify the review ID against the current evidence and save the decision, local OS user, and time in SQLite. They make no agent call. After approval, run `advance` separately to start the next stage. Rejection blocks the run. If evidence changes, the affected stages stay blocked. Inspect and review the gate again once the evidence is valid. If an upstream output no longer matches the saved run, restore the verified version or create a new run for the revised work. Use a new run to approve changed evidence after dependent work has already started.
+
+Map approval outputs such as `requirements-decision` to project-owned JSON receipt paths. Use a new receipt path for each run that shares the project. An approval writes receipts before saving the decision and preserves existing files with different content. SQLite holds the official decision. Later stages receive the original receipt paths. If a fresh approval needs a different receipt at an existing path, move the old receipt before approving. Keep receipt paths Git-ignored when they are written after integration.
 
 Deterministic gates require an explicit `--check` selection on the advance that reaches them. The built-in handlers use these bindings and evidence.
 

@@ -63,6 +63,7 @@ class StageStatus(StrEnum):
     FAILED = "failed"
     TIMED_OUT = "timed_out"
     STOPPED = "stopped"
+    REJECTED = "rejected"
 
 
 @dataclass(frozen=True)
@@ -275,15 +276,32 @@ class RunStore:
         mapping = _object(_loads(row["artifact_mapping"]))
         refs = _strings(_loads(row["change_refs"]))
         stages = {}
+        kinds = {stage.id: stage.kind for stage in plan}
         for record in db.execute("SELECT * FROM stages WHERE run_id = ?", (row["id"],)):
             status = StageStatus(record["status"])
             attempt_id = record["attempt_id"]
             evidence = _object(_loads(record["evidence"]))
             resolution = _object(_loads(record["resolution"])) if record["resolution"] is not None else None
+            if kinds.get(record["stage_id"]) == "approval" and status is not StageStatus.PENDING:
+                decision = _object(evidence["approval"])
+                if (
+                    status not in (StageStatus.SUCCEEDED, StageStatus.REJECTED)
+                    or attempt_id is not None or resolution is not None
+                    or decision.get("decision") != ("approve" if status is StageStatus.SUCCEEDED else "reject")
+                    or not isinstance(decision.get("operator"), str) or not decision["operator"].strip()
+                    or not isinstance(decision.get("recorded_at"), str)
+                    or datetime.fromisoformat(decision["recorded_at"]).tzinfo is None
+                    or not isinstance(decision.get("review_id"), str) or not decision["review_id"]
+                ):
+                    raise ValueError("invalid approval decision")
+                _object(evidence["inputs"])
+                _object(evidence["artifacts"])
+                stages[record["stage_id"]] = StageRecord(status, None, evidence)
+                continue
             if status is StageStatus.PENDING:
                 if attempt_id is not None or evidence or resolution is not None:
                     raise ValueError("pending stage has attempt data")
-            elif not attempt_id:
+            elif not attempt_id or status is StageStatus.REJECTED:
                 raise ValueError("attempted stage is missing its attempt ID")
             if status is StageStatus.IN_PROGRESS and (row["stopped"] or evidence or resolution is not None):
                 raise ValueError("invalid in-progress attempt")
@@ -408,7 +426,7 @@ class RunExecution:
         self._finished = False
 
     def start(self, stage_id: str) -> str:
-        if self._stage_id is not None:
+        if self._stage_id is not None or self._finished:
             raise RunStateError("This execution already started an attempt")
         record = self.snapshot.stages.get(stage_id)
         if record is None or record.status is not StageStatus.PENDING:
@@ -425,6 +443,35 @@ class RunExecution:
                 raise RunStateError(f"Stage {stage_id!r} is not pending in run {self.snapshot.id}")
         self._stage_id = stage_id
         return attempt_id
+
+    def record_approval(
+        self, stage_id: str, *, approved: bool, operator: str, review_id: str,
+        inputs: Mapping[str, object], artifacts: Mapping[str, object],
+    ) -> dict[str, str]:
+        """Commit a human decision under the same lock used by advance."""
+        if self._stage_id is not None or self._finished or not any(
+            stage.id == stage_id and stage.kind == "approval" for stage in self.snapshot.plan
+        ):
+            raise RunStateError(f"Stage {stage_id!r} is unavailable for an approval decision")
+        if self.snapshot.stages[stage_id].status not in (StageStatus.PENDING, StageStatus.SUCCEEDED):
+            raise RunStateError(f"Approval {stage_id!r} has already been rejected")
+        if not operator.strip() or not review_id:
+            raise RunStateError("Approval requires an operator and a review ID")
+        decision = {
+            "decision": "approve" if approved else "reject",
+            "operator": operator,
+            "review_id": review_id,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        evidence = _dumps({"approval": decision, "inputs": dict(inputs), "artifacts": dict(artifacts)})
+        status = StageStatus.SUCCEEDED if approved else StageStatus.REJECTED
+        with self._db:
+            self._db.execute(
+                "UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = ?",
+                (status, evidence, self.snapshot.id, stage_id),
+            )
+        self._finished = True
+        return decision
 
     def finish(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
         if self._stage_id is None or self._finished:

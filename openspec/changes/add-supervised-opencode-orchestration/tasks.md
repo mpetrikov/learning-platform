@@ -16,5 +16,5 @@ Follow the [design](design.md) and the [orchestration spec](specs/workflow-orche
 
 ## 3. Runtime human approval gates
 
-- [ ] 3.1 Add inspection and explicit approve or reject actions. Test that pending, rejected, and stale approvals block dispatch, valid approvals survive restart, and a decision makes no agent call. Document the operator flow.
-- [ ] 3.2 Test a complete supervised run with an offline adapter, including interruption, recovery without replay, a human gate, and an original artifact handoff. Run the full unit suite and strict OpenSpec validation.
+- [x] 3.1 Add inspection and explicit approve or reject actions. Test that pending, rejected, and stale approvals block dispatch, valid approvals survive restart, and a decision makes no agent call. Document the operator flow.
+- [x] 3.2 Test a complete supervised run with an offline adapter, including interruption, recovery without replay, a human gate, and an original artifact handoff. Run the full unit suite and strict OpenSpec validation.

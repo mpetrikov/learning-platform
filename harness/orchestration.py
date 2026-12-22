@@ -2,9 +2,11 @@
 
 import json
 import math
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 
 from .artifacts import ArtifactBinding, ArtifactError, ArtifactEvidence, GitRevisions, capture_files
@@ -38,6 +40,15 @@ class AdvanceResult:
     stage_id: str | None = None
     attempt_id: str | None = None
     diagnostics: str = ""
+    approval: "ApprovalReview | None" = None
+
+
+@dataclass(frozen=True)
+class ApprovalReview:
+    run_id: str
+    stage_id: str
+    review_id: str
+    inputs: dict[str, ArtifactEvidence]
 
 
 @dataclass(frozen=True)
@@ -91,9 +102,16 @@ class SequentialOrchestrator:
     def _advance(self, execution: RunExecution, timeout: float) -> AdvanceResult:
         run = execution.snapshot
         stage = next((item for item in run.plan if run.stages[item.id].status is not StageStatus.SUCCEEDED), None)
+        git = GitRevisions(run.project_root)
+        try:
+            _verify_approvals(run, stage, git)
+        except ArtifactError as exc:
+            return AdvanceResult(AdvanceStatus.BLOCKED, stage.id if stage else None, diagnostics=str(exc))
         if stage is None:
             return AdvanceResult(AdvanceStatus.RUN_COMPLETE)
         record = run.stages[stage.id]
+        if record.status is StageStatus.REJECTED:
+            return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="Human approval was rejected")
         if record.status is not StageStatus.PENDING:
             reason = record.evidence.get("diagnostics", "")
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, record.attempt_id,
@@ -103,14 +121,16 @@ class SequentialOrchestrator:
             return AdvanceResult(
                 AdvanceStatus.BLOCKED, stage.id, diagnostics=f"Unfinished dependencies: {', '.join(missing)}"
             )
-        if stage.kind == "approval":
-            return AdvanceResult(AdvanceStatus.WAITING_APPROVAL, stage.id, diagnostics="Human approval is required")
         handler = self.checks.get(stage.id) if stage.kind == "deterministic_gate" else None
         if stage.kind == "deterministic_gate" and handler is None:
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="No trusted check handler configured")
 
-        git = GitRevisions(run.project_root)
         try:
+            if stage.kind == "approval":
+                return AdvanceResult(
+                    AdvanceStatus.WAITING_APPROVAL, stage.id, diagnostics="Human approval is required",
+                    approval=_review(run, stage, git),
+                )
             inputs = _resolve_inputs(run, stage, git)
             paths = {}
             for name in stage.outputs:
@@ -171,6 +191,118 @@ class SequentialOrchestrator:
         return AdvanceResult(status, stage.id, attempt_id, diagnostics)
 
 
+def inspect_approval(store: RunStore, run_id: str, stage_id: str) -> ApprovalReview:
+    run = store.inspect(run_id)
+    stage, git = _reviewable_gate(run, stage_id)
+    return _review(run, stage, git)
+
+
+def decide_approval(
+    store: RunStore, run_id: str, stage_id: str, *, approved: bool, review_id: str,
+) -> dict[str, str]:
+    with store.execution(run_id) as execution:
+        run = execution.snapshot
+        stage, git = _reviewable_gate(run, stage_id)
+        review = _review(run, stage, git)
+        if review_id != review.review_id:
+            raise RunStateError(f"Approval {stage_id!r} review has changed. Inspect and review it again")
+        previous = run.stages[stage_id].evidence.get("approval")
+        if approved and previous is not None and previous["review_id"] != review_id:
+            affected = {stage.id}
+            for later in run.plan:
+                if affected.intersection(later.dependencies):
+                    affected.add(later.id)
+                    if run.stages[later.id].status is not StageStatus.PENDING:
+                        raise RunStateError(f"Approval {stage_id!r} affects completed work. Create a new run")
+
+        # POSIX project locking already limits decisions to local POSIX users.
+        from pwd import getpwuid
+
+        uid = os.geteuid()
+        try:
+            operator = getpwuid(uid).pw_name
+        except KeyError:
+            operator = str(uid)
+
+        inputs = {key: asdict(value) for key, value in review.inputs.items()}
+        outputs = _publish_approval(run, stage, review, operator, git) if approved else {}
+        return execution.record_approval(
+            stage.id, approved=approved, operator=operator, review_id=review_id, inputs=inputs, artifacts=outputs,
+        )
+
+
+def _reviewable_gate(run: RunSnapshot, stage_id: str) -> tuple[PlannedStage, GitRevisions]:
+    for stage in run.plan:
+        status = run.stages[stage.id].status
+        if stage.id == stage_id and stage.kind == "approval" and status in (StageStatus.PENDING, StageStatus.SUCCEEDED):
+            git = GitRevisions(run.project_root)
+            _verify_approvals(run, stage, git)
+            return stage, git
+        if status is not StageStatus.SUCCEEDED:
+            break
+    raise RunStateError(f"Approval {stage_id!r} is not ready for review")
+
+
+def _review(run: RunSnapshot, stage: PlannedStage, git: GitRevisions) -> ApprovalReview:
+    inputs = _resolve_inputs(run, stage, git)
+    content = {
+        "run_id": run.id, "stage_id": stage.id, "inputs": {key: asdict(value) for key, value in inputs.items()},
+    }
+    review_id = sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+    return ApprovalReview(run.id, stage.id, review_id, inputs)
+
+
+def _verify_approvals(run: RunSnapshot, stage: PlannedStage | None, git: GitRevisions) -> None:
+    required = {item.id for item in run.plan} if stage is None else set(stage.dependencies)
+    approvals = []
+    for dependency in reversed(run.plan):
+        if dependency.id in required:
+            required.update(dependency.dependencies)
+            if dependency.kind == "approval" and run.stages[dependency.id].status is StageStatus.SUCCEEDED:
+                approvals.append(dependency)
+    for gate in reversed(approvals):
+        saved = run.stages[gate.id].evidence
+        try:
+            review = _review(run, gate, git)
+            if saved["approval"]["review_id"] != review.review_id or saved["inputs"] != {
+                key: asdict(value) for key, value in review.inputs.items()
+            }:
+                raise ArtifactError("reviewed evidence has changed")
+            if saved["artifacts"] != _capture_outputs(run, gate, {}, git):
+                raise ArtifactError("the decision artifact has changed")
+        except ArtifactError as exc:
+            raise ArtifactError(f"Approval {gate.id!r} is stale: {exc}") from exc
+
+
+def _publish_approval(
+    run: RunSnapshot, stage: PlannedStage, review: ApprovalReview, operator: str, git: GitRevisions,
+) -> dict[str, dict]:
+    # The database is authoritative. An identical receipt can be reused if a commit was interrupted.
+    receipt = (json.dumps({**asdict(review), "decision": "approve", "operator": operator}, indent=2, sort_keys=True)
+               + "\n").encode()
+    paths = []
+    for name in stage.outputs:
+        binding = _binding(run, name)
+        if binding.kind != "files":
+            raise ArtifactError(f"Approval output {name!r} requires a file binding")
+        paths.extend(binding.resolve(run.project_root, name))
+    for path in dict.fromkeys(paths):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with path.open("xb") as stream:
+                    stream.write(receipt)
+            except FileExistsError:
+                if not path.is_file():
+                    raise ArtifactError(f"Approval receipt {path} is not a regular file")
+                with path.open("rb") as stream:
+                    if stream.read(len(receipt) + 1) != receipt:
+                        raise ArtifactError(f"Approval receipt {path} already contains different content")
+        except OSError as exc:
+            raise ArtifactError(f"Cannot write approval receipt {path}: {exc}") from exc
+    return _capture_outputs(run, stage, {}, git)
+
+
 def _binding(run: RunSnapshot, artifact: str) -> ArtifactBinding:
     return ArtifactBinding.parse(artifact, run.artifact_mapping.get(artifact))
 
@@ -190,6 +322,8 @@ def _input_evidence(run: RunSnapshot, artifact: str) -> dict | None:
                 return item
         raise ArtifactError(f"Artifact {artifact!r} lacks output evidence from stage {producer!r}")
     for stage in run.plan:
+        if stage.kind == "approval":
+            continue
         record = run.stages[stage.id]
         inputs = record.evidence.get("inputs")
         if record.status is StageStatus.SUCCEEDED and isinstance(inputs, dict) and artifact in inputs:
