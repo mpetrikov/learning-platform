@@ -45,7 +45,7 @@ Stages 4–7 need approval before implementation. The [Astra report](review-astr
 
 ## 7. Operator & Agent Contracts
 
-- [ ] 7.1 **M5** — Validate OpenCode-specific timeout bounds before persisting an agent attempt. Test 86,401 seconds and then a supported value on the same saved run. Assert that the first call saves no attempt and starts no process, and the second dispatches once. Check the adapter boundary without adding OpenCode limits to other backends.
-- [ ] 7.2 **L2** — Pass the shared JSON evidence contract to QA and review agents. Test the actual generated request for the output path, report and attempt identity, revision, and boolean result. Verify that reports following the supplied contract pass validation.
+- [x] 7.1 **M5** — Validate OpenCode-specific timeout bounds before persisting an agent attempt. Test 86,401 seconds and then a supported value on the same saved run. Assert that the first call saves no attempt and starts no process, and the second dispatches once. Check the adapter boundary without adding OpenCode limits to other backends.
+- [x] 7.2 **L2** — Pass the shared JSON evidence contract to QA and review agents. Test the actual generated request for the output path, report and attempt identity, revision, and boolean result. Verify that reports following the supplied contract pass validation.
 
 After stages 4–7, run the complete offline unit suite, strict OpenSpec validation, and Git diff checks. Request an independent follow-up review while the change is active.

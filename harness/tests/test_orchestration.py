@@ -14,10 +14,13 @@ from harness.__main__ import main
 from harness.artifacts import capture_files
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
+from harness.opencode import OpenCodeAdapter
 from harness.orchestration import AdvanceStatus, CheckResult, SequentialOrchestrator
 from harness.planning import Plan
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import Stage
+
+from .test_opencode import completed, records, text_event
 
 
 def stage(name, kind="agent", *, inputs=(), outputs=(), dependencies=()):
@@ -93,6 +96,38 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(state.evidence["execution"]["status"], backend.value)
                 self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
                 self.adapter.execute.assert_called_once()
+
+    def test_opencode_timeout_validation_leaves_saved_run_ready_for_explicit_advance(self):
+        run = self.create(stage("first"))
+        executable = self.root / "opencode"
+        executable.touch()
+        process = Mock(side_effect=[
+            completed(b"architect (all)\n"),
+            completed(records(text_event("Agent summary"))),
+        ])
+        runner = SequentialOrchestrator(self.store, OpenCodeAdapter(runner=process))
+        with patch("harness.opencode.shutil.which", return_value=str(executable)) as which:
+            rejected = runner.advance(run.id, timeout_seconds=86_401)
+            self.assertIs(rejected.status, AdvanceStatus.BLOCKED)
+            self.assertIsNone(rejected.attempt_id)
+            self.assertIn("86400", rejected.diagnostics)
+            self.assertEqual(self.store.inspect(run.id), run)
+            which.assert_not_called()
+            process.assert_not_called()
+
+            accepted = runner.advance(run.id, timeout_seconds=86_400)
+            self.assertIs(accepted.status, AdvanceStatus.COMPLETED, accepted.diagnostics)
+            self.assertEqual(self.store.inspect(run.id).stages["first"].attempt_id, accepted.attempt_id)
+
+        self.assertEqual([call.args[0][1:3] for call in process.call_args_list],
+                         [["agent", "list"], ["run", "--agent=architect"]])
+
+    def test_adapter_without_timeout_validation_has_no_opencode_limit(self):
+        run = self.create(stage("first"))
+        result = SequentialOrchestrator(self.store, self.adapter).advance(run.id, timeout_seconds=86_401)
+        self.assertIs(result.status, AdvanceStatus.COMPLETED)
+        self.adapter.execute.assert_called_once()
+        self.assertEqual(self.adapter.execute.call_args.args[0].timeout_seconds, 86_401)
 
     def test_unknown_attempt_outcome_blocks_other_runs(self):
         first = self.create(stage("first"))

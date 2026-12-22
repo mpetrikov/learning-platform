@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class ExecutionStatus(str, Enum):
@@ -56,4 +56,11 @@ class ExecutionResult:
 class ExecutionAdapter(Protocol):
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute one prompt and return its outcome and available attempt metadata."""
+        ...
+
+
+@runtime_checkable
+class AdapterTimeoutValidation(Protocol):
+    def validate_timeout(self, timeout_seconds: float) -> None:
+        """Raise ValueError for unsupported timeouts without starting work."""
         ...

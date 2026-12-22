@@ -319,10 +319,18 @@ class ApprovalTests(unittest.TestCase):
             (self.root / bindings[name]["paths"][0]).write_text(f"Original {name}", encoding="utf-8")
         run = self.store.create(sequential, artifact_mapping=bindings, change_refs=("openspec/changes/example",))
         calls = []
+        reports = {
+            "testing": "test-results",
+            "code-review": "code-review-result",
+            "design-review": "design-review-result",
+            "security-review": "security-review-result",
+        }
+        written_reports = set()
         integrated = None
 
         def execute(request):
-            message = json.loads(request.prompt.split("\n\n", 1)[1])
+            instructions, payload = request.prompt.split("\n\n", 1)
+            message = json.loads(payload)
             name = message["stage"]
             calls.append(name)
             self.assertEqual(request.cwd, self.root)
@@ -335,16 +343,28 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(json.loads((request.cwd / approved).read_text(encoding="utf-8"))["decision"], "approve")
             if "integrated-revision" in message["original_inputs"]:
                 self.assertEqual(message["original_inputs"]["integrated-revision"], integrated)
+            if name in reports:
+                artifact = reports[name]
+                [contract] = message["json_reports"]
+                self.assertEqual(contract["path"], bindings[artifact]["paths"][0])
+                self.assertIn("JSON boolean true", instructions)
+                self.assertIn("false if it failed", instructions)
+                attempt = self.store.inspect(run.id).stages[name].attempt_id
+                self.assertIsNotNone(attempt)
+                self.assertIs(contract["template"]["passed"], False)
+                self.assertEqual(contract["template"], {
+                    "artifact_id": artifact, "stage_id": name, "attempt_id": attempt,
+                    "revision": integrated, "passed": False,
+                })
+                report = {**contract["template"], "passed": True}
+                (request.cwd / contract["path"]).write_text(json.dumps(report), encoding="utf-8")
+                written_reports.add(artifact)
+            else:
+                self.assertNotIn("json_reports", message)
             for artifact, paths in message["expected_file_outputs"].items():
                 [path] = paths
-                value = f"Original {artifact}"
-                if artifact == "test-results" or artifact.endswith("-review-result"):
-                    attempt = self.store.inspect(run.id).stages[name].attempt_id
-                    value = json.dumps({
-                        "passed": True, "revision": integrated, "artifact_id": artifact,
-                        "stage_id": name, "attempt_id": attempt,
-                    })
-                (request.cwd / path).write_text(value, encoding="utf-8")
+                if artifact != reports.get(name):
+                    (request.cwd / path).write_text(f"Original {artifact}", encoding="utf-8")
             if name == "requirements":
                 raise KeyboardInterrupt
             return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="Summary from the fake worker")
@@ -395,6 +415,7 @@ class ApprovalTests(unittest.TestCase):
 
         self.assertEqual(reviewed, [item.id for item in stages if item.kind == "approval"])
         self.assertEqual(calls, [item.id for item in stages if item.kind == "agent"])
+        self.assertEqual(written_reports, set(reports.values()))
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
         saved = store.inspect(run.id).stages
         self.assertTrue(all(record.status is StageStatus.SUCCEEDED for record in saved.values()))

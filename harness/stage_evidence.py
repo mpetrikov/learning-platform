@@ -108,6 +108,16 @@ def verify_report_bindings(run: RunSnapshot) -> None:
     require_distinct_files(paths)
 
 
+def report_template(artifact: str, stage_id: str, attempt_id: str, revision: str) -> dict[str, str | bool]:
+    return {
+        "artifact_id": artifact,
+        "stage_id": stage_id,
+        "attempt_id": attempt_id,
+        "revision": revision,
+        "passed": False,
+    }
+
+
 def verify_report(
     run: RunSnapshot, artifact: str, files: Mapping[str, str] | None, stage_id: str,
     attempt_id: str | None, revision: str | None,
@@ -122,8 +132,10 @@ def verify_report(
         raise ArtifactError(f"Cannot read report {artifact!r}: {exc}") from exc
     if sha256(content).hexdigest() != digest:
         raise ArtifactError(f"Report {artifact!r} differs from its saved evidence")
-    identity = {"artifact_id": artifact, "stage_id": stage_id, "attempt_id": attempt_id, "revision": revision}
-    if not isinstance(report, dict) or any(report.get(key) != value for key, value in identity.items()):
+    expected = report_template(artifact, stage_id, attempt_id, revision)
+    if not isinstance(report, dict) or any(
+        report.get(key) != value for key, value in expected.items() if key != "passed"
+    ):
         raise ArtifactError(f"Report {artifact!r} has a mismatched artifact, producer, attempt or revision")
     if type(report.get("passed")) is not bool:
         raise ArtifactError(f"Report {artifact!r} requires a boolean passed result")
@@ -146,6 +158,9 @@ def prepare_outputs(
 ) -> tuple[dict[str, tuple[Path, ...]], dict[str, dict[str, str | None]]]:
     if REPORTS.intersection(stage.outputs):
         verify_report_bindings(run)
+        integrated = inputs.get("integrated-revision")
+        if integrated is None or not integrated.revision:
+            raise ArtifactError(f"Reports for {stage.id!r} require the integrated revision")
     paths, starting = {}, {}
     for name in stage.outputs:
         binding = artifact_binding(run, name)

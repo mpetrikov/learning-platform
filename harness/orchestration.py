@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .approval_evidence import ApprovalReview
 from .artifacts import ArtifactError, ArtifactEvidence
-from .execution import ExecutionAdapter, ExecutionRequest, ExecutionStatus
+from .execution import AdapterTimeoutValidation, ExecutionAdapter, ExecutionRequest, ExecutionStatus
 from .run_state import (
     InterruptedAttemptError,
     PlannedStage,
@@ -22,7 +22,7 @@ from .run_state import (
     operator_identity,
     review_approval,
 )
-from .stage_evidence import artifact_binding
+from .stage_evidence import REPORTS, artifact_binding, report_template
 
 
 class AdvanceStatus(StrEnum):
@@ -119,6 +119,12 @@ class SequentialOrchestrator:
         if stage.kind == "deterministic_gate" and handler is None:
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="No trusted check handler configured")
 
+        if stage.kind == "agent" and isinstance(self.adapter, AdapterTimeoutValidation):
+            try:
+                self.adapter.validate_timeout(timeout)
+            except ValueError as exc:
+                return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics=str(exc))
+
         try:
             if stage.kind == "approval":
                 return AdvanceResult(
@@ -143,7 +149,9 @@ class SequentialOrchestrator:
                 published = result.published
             else:
                 assert stage.role is not None
-                request = ExecutionRequest(stage.role, _prompt(run, stage, inputs, paths), run.project_root, timeout)
+                request = ExecutionRequest(
+                    stage.role, _prompt(run, stage, attempt_id, inputs, paths), run.project_root, timeout,
+                )
                 result = self.adapter.execute(request)
                 evidence["execution"] = asdict(result)
                 diagnostics = result.diagnostics
@@ -203,7 +211,7 @@ def decide_approval(
 
 
 def _prompt(
-    run: RunSnapshot, stage: PlannedStage, inputs: Mapping[str, ArtifactEvidence],
+    run: RunSnapshot, stage: PlannedStage, attempt_id: str, inputs: Mapping[str, ArtifactEvidence],
     paths: Mapping[str, tuple[Path, ...]],
 ) -> str:
     generated, originals = {}, {}
@@ -218,10 +226,24 @@ def _prompt(
     }
     if originals:
         data["reused_original_outputs"] = originals
+    report_instructions = ""
+    if report_names := REPORTS.intersection(generated):
+        revision = inputs["integrated-revision"].revision
+        assert revision is not None
+        data["json_reports"] = [
+            {"path": generated[name][0], "template": report_template(name, stage.id, attempt_id, revision)}
+            for name in sorted(report_names)
+        ]
+        report_instructions = (
+            "For each entry in json_reports, write its template as a JSON object at the given path. "
+            "Keep the identity fields exactly as supplied. Set passed to the JSON boolean true "
+            "if the check passed or false if it failed. "
+        )
     return (
         "Perform only the named SDLC stage in this project. Read the original inputs at the listed "
         "project-relative paths and use any recorded Git revisions. Write the expected file outputs. "
         "Preserve any reused originals exactly as provided. "
-        "Report blockers to the operator. Do not approve gates or start a later stage.\n\n"
+        + report_instructions
+        + "Report blockers to the operator. Do not approve gates or start a later stage.\n\n"
         + json.dumps(data, ensure_ascii=False, indent=2)
     )

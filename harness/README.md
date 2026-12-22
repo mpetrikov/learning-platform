@@ -71,6 +71,8 @@ Create saves the sequential plan and its bindings. Use the same scope flags as `
 
 Each `advance` runs at most one stage and prints a JSON outcome. `completed` and `run_complete` return exit code `0`. Other outcomes return `1`. The example's next advance stops at `requirements-approval` with `waiting_approval` and shows the original evidence to review. Failures and timeouts stop the run from progressing. Interrupted attempts need the operator check described above before any run for that project can dispatch again.
 
+For an OpenCode agent stage, `--timeout` must be greater than zero and at most 86,400 seconds. An out-of-range value returns `blocked` before saving an attempt or launching a process. Advance the same run explicitly with a supported value.
+
 ### Review and decide a gate
 
 Read the original files or Git revisions listed in the gate inspection. Copy its `review_id` after reviewing that evidence. Run `approve` or `reject` with that ID.
@@ -94,6 +96,8 @@ Deterministic gates require an explicit `--check` selection on the advance that 
 Generated outputs must be new or have different content from the start of the attempt. For a file output that hands off an existing original document, set `"reuse_original": true` in its file binding. The runner verifies that the saved paths and bytes of that original match at completion and recovery. Independent reports require new attempt evidence.
 
 Older gate results and interrupted attempts may lack the starting output snapshot. The runner preserves their records and requires a new run for work that depends on such a gate. An operator can still stop an interrupted run.
+
+Supervised QA and review requests include a `json_reports` entry for each required report, with its project-relative path and a JSON template. The agent copies the supplied identity fields and sets `passed` to `true` or `false` according to the result.
 
 ## Run one prompt from Python
 

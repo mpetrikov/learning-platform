@@ -95,6 +95,7 @@ class OpenCodeTests(unittest.TestCase):
             {"cwd": self.request.cwd / "missing"}, {"timeout_seconds": 0},
             {"timeout_seconds": -1}, {"timeout_seconds": float("nan")},
             {"timeout_seconds": float("inf")}, {"timeout_seconds": True},
+            {"timeout_seconds": 86_401},
             {"model": "provider"}, {"model": "provider/"}, {"model": "/model"},
             {"model": "provider/ "},
         ):

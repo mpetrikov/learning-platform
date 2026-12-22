@@ -239,9 +239,6 @@ def _validate(request: ExecutionRequest) -> tuple[Path, bytes]:
         raise ValueError("The role must be a nonblank agent name on one line.")
     if not isinstance(request.prompt, str) or not request.prompt.strip():
         raise ValueError("The prompt must not be blank.")
-    timeout = request.timeout_seconds
-    if type(timeout) not in (int, float) or not 0 < timeout <= _MAX_TIMEOUT_SECONDS:
-        raise ValueError(f"The timeout must be greater than 0 and at most {_MAX_TIMEOUT_SECONDS} seconds.")
     if request.model is not None:
         provider, _, model = request.model.partition("/") if isinstance(request.model, str) else ("", "", "")
         if not provider or not model or any(c.isspace() or c == "\0" for c in provider + model):
@@ -269,6 +266,11 @@ class OpenCodeAdapter:
         self._runner = _run_process if runner is None else partial(runner, capture_output=True)
         self._clock = clock
 
+    @staticmethod
+    def validate_timeout(timeout_seconds: float) -> None:
+        if type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= _MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"The timeout must be greater than 0 and at most {_MAX_TIMEOUT_SECONDS} seconds.")
+
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
         start = self._clock()
         result = self._execute(request, start)
@@ -276,6 +278,7 @@ class OpenCodeAdapter:
 
     def _execute(self, request: ExecutionRequest, start: float) -> ExecutionResult:
         try:
+            self.validate_timeout(request.timeout_seconds)
             cwd, prompt = _validate(request)
         except (OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
             return ExecutionResult(Status.INVALID_REQUEST, 0, diagnostics=str(exc))

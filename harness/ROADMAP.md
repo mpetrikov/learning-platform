@@ -25,6 +25,7 @@
 - [x] [Recovery and state consistency](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#4-recovery--state-consistency). SQLite format 2 validates stage history and verifies interrupted attempts before recording completion.
 - [x] [Artifact provenance and deterministic gates](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#5-artifact-provenance--deterministic-gates). Integration verifies committed implementation evidence. Independent reports carry attempt identity, and stale gate evidence blocks dependent work.
 - [x] [Approval lifecycle and release integrity](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#6-approval-lifecycle--release-integrity). Release approval covers the integrated commit and quality evidence. SQLite preserves decisions and invalidations and supports explicit receipt reconciliation.
+- [x] [Operator and agent contracts](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#7-operator--agent-contracts). OpenCode validates timeouts before recording an attempt. QA and review requests include the JSON report contract for the current attempt and revision.
 
 #### Follow-up work
 
