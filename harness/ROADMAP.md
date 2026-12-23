@@ -8,7 +8,7 @@
 4. OpenAI and DeepSeek provider configuration.
 5. [SDLC workflow](workflows/sdlc.md) design.
 6. Reusable [agent roles](roles/).
-7. Herdr integration and smoke testing.
+7. Herdr integration and smoke testing. [Herdr adapter task 3.2](../openspec/changes/add-herdr-execution-adapter/tasks.md#3-integration-verification) tracks documentation of the original smoke test (foundation review L3).
 
 ## In progress
 
@@ -32,6 +32,7 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 - [x] [Gate evidence compatibility](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#9-gate-evidence-compatibility). Versioned deterministic gate passes support supervised recovery. Older passes remain inspectable and cannot authorize work. All 127 offline tests and strict OpenSpec validation passed.
 - [x] [Reviewer permissions and report publication](../openspec/changes/fix-foundational-workflow-contracts/tasks.md#1-reviewer-permissions-h1). Code, design, and security reviewers keep read-only permissions. Harness validates both outputs from the current attempt and publishes them at the stage's mapped paths. All 140 offline tests and strict OpenSpec validation passed.
 - [x] [Original artifact handoffs](../openspec/changes/fix-foundational-workflow-contracts/tasks.md#2-original-artifact-handoffs-m1-and-m2). Code review receives the committed baseline-to-candidate diff, and the planner receives the original design system when UX/UI design applies. All 146 offline tests, all 16 scope combinations in each planning mode, and strict OpenSpec validation passed.
+- [x] [Documentation and lifecycle contracts](../openspec/changes/fix-foundational-workflow-contracts/tasks.md#3-documentation-and-lifecycle-contracts-m3-l1-l2). The operator guide covers immutable implementation task evidence, post-run OpenSpec reconciliation, environment setup, and current role-based model selection. An offline supervised fixture verified the documented mapping, stale evidence blocking, and reconciliation. The full 146-test suite, both scope matrices, effective OpenCode 1.19.6 configuration checks, and strict OpenSpec validation passed.
 
 #### Follow-up work
 
@@ -59,7 +60,7 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 - Keep UX/UI design and design review independent.
 - Give agents direct access to original artifacts so requirements, decisions, and design details survive handoffs.
 - Use isolated Git worktrees for parallel source changes.
-- Route models based on agent role and task complexity.
+- Use the [documented role-based model selection](README.md#model-routing). Complexity-based selection remains future work.
 - Require human approval for significant decisions.
 
 ## Maintaining this roadmap

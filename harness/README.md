@@ -1,6 +1,84 @@
 # Development harness
 
-Use Python 3.12 from the repository root to preview the SDLC plan.
+## Environment setup
+
+Run the harness inside Ubuntu on WSL2, with the checkout and target project
+on a local Linux filesystem, for example under `~/projects`. The run store
+uses POSIX file locks and SQLite. Keep active run state on the Linux
+filesystem, outside Windows-mounted and network filesystems. Check the
+distribution and its WSL mode with `wsl -l -v` from Windows PowerShell.
+See [Microsoft's WSL installation instructions](https://learn.microsoft.com/en-us/windows/wsl/install).
+
+| Component | Requirement or supported baseline | Verified setup |
+| --- | --- | --- |
+| WSL and Ubuntu | WSL2 with Ubuntu 24.04 LTS for this setup. The run store requires a POSIX local filesystem. | WSL2, Ubuntu 24.04.3 LTS, kernel 6.6.87.2-microsoft-standard-WSL2, ext4 |
+| Python | Use Python 3.12. The harness and offline unit tests use the standard library. | 3.12.3 |
+| Git | Git on the Linux `PATH` for checkout, integration, and offline fixtures. The minimum Git version has not been qualified. | 2.43.0 |
+| Node.js and npm | The OpenSpec 2.4.1 package declares Node.js 22.20.0 or newer. Reproduce the verified two-CLI setup with Node.js 24.24.0. | Node.js 24.24.0, npm 11.21.3 |
+| OpenSpec | Use the verified CLI for the existing repository's OpenSpec artifacts. | 2.4.1 |
+| OpenCode | Use the qualified version for supervised execution and effective configuration tests. | 1.19.6 |
+
+Install Ubuntu's `python3` and `git` packages if needed. Install Linux
+Node.js 24.24.0 with a version manager such as [nvm](https://github.com/nvm-sh/nvm),
+then select it in the WSL shell. This npm command targets the verified
+package versions and installs them into the selected Node directory.
+
+```sh
+node_prefix=$(dirname "$(dirname "$(command -v node)")")
+npm install --global --prefix "$node_prefix" @fission-ai/openspec@2.4.1 opencode-ai@1.19.6
+```
+
+The published packages and versions match the verified local setup.
+Installation needs package registry access. The checkout already contains
+the OpenSpec project files. See the [OpenSpec installation documentation](https://github.com/Fission-AI/OpenSpec#quick-start)
+and [OpenCode installation documentation](https://opencode.ai/docs/).
+
+### CLI discovery in WSL
+
+Set `PATH` in the shell or launcher that actually starts the harness.
+Non-interactive shells can skip nvm initialization. For the default nvm
+layout, prepend the installed Node directory before any Windows CLI paths.
+Adjust the path if Node was installed elsewhere.
+
+```sh
+export PATH="$HOME/.nvm/versions/node/v24.24.0/bin:$PATH"
+for tool in python3 git node npm openspec opencode; do
+    command -v "$tool" || break
+done
+python3 --version
+git --version
+node --version
+npm --version
+openspec --version
+opencode --version
+lsb_release -ds
+uname -r
+findmnt -no FSTYPE -T .
+```
+
+Check discovery and versions in the same environment used by a scheduled
+job or supervisor. The supervised CLI discovers `opencode` on that
+process's `PATH`. The standalone Python adapter also accepts an explicit
+executable path. See [OpenCode CLI qualification](#opencode-cli-qualification).
+
+### Provider authentication
+
+In a private interactive WSL terminal, run `opencode auth login`. Select
+OpenAI and complete an offered sign-in method for the account that has
+access to the configured models. Run it again, select DeepSeek, and enter
+the DeepSeek API key at the credential prompt. OpenCode manages the local
+credentials for that Linux user. Run the supervisor as that user with the
+same home and user data configuration so it can find the saved credentials.
+Keep credentials out of repository files, command arguments, prompts, and
+logs. See the [OpenCode provider setup guide](https://opencode.ai/docs/providers/).
+
+The commands in [offline verification](#offline-verification) require no
+provider credentials. Provider sign-in and remote model entitlement need
+separate live verification.
+
+## Preview the SDLC plan
+
+From the repository root, run either planning mode.
 
 ```sh
 python3 -m harness plan --mode opencode
@@ -73,6 +151,63 @@ Each `advance` runs at most one stage and prints a JSON outcome. `completed` and
 
 For an OpenCode agent stage, `--timeout` must be greater than zero and at most 86,400 seconds. An out-of-range value returns `blocked` before saving an attempt or launching a process. Advance the same run explicitly with a supported value.
 
+### Implementation task lifecycle
+
+1. Before `run create`, choose a unique, project-relative, Git-ignored path
+   for the run's plan snapshot. The operator owns the artifact mapping.
+   Add the following entry to the mapping used at creation, replacing
+   `my-change-run-01` with a unique directory for this run.
+
+   ```json
+   {
+     "implementation-tasks": {
+       "kind": "files",
+       "paths": ["records/plans/my-change-run-01/implementation-tasks.md"]
+     }
+   }
+   ```
+
+   Use a fresh path separate from `openspec/changes/my-change/tasks.md`.
+   Keep the path outside the reserved `.harness/` state directory and
+   distinct from protected inputs and other outputs, including aliases.
+   Verify the ignore rule with `git check-ignore` from the target project.
+   Create the parent directory if needed and leave the snapshot file absent
+   before planning. This binding is a generated output.
+
+2. After the applicable approvals, the planner writes the plan to the path
+   supplied in `expected_file_outputs`. It includes task IDs, direct links
+   to original artifacts, dependencies, and verification steps. On
+   successful planning the run records its output paths and content hashes.
+   Preserve the path and bytes, including checkboxes and line endings.
+   Implementation, integration, and QA use this original evidence. Missing
+   or changed evidence blocks dependent stages that require it.
+
+3. While the run is active, use `run inspect` to read stage statuses,
+   attempt IDs, and recorded evidence. Developers record task outcomes in
+   the mapped implementation check results. QA records coverage and
+   blockers in the mapped test results and defect reports. Keep both the
+   snapshot and the OpenSpec task checkboxes unchanged during the run.
+   Requirements or plan changes follow the existing invalidation,
+   approval, and revalidation rules. Use a fresh run and binding when
+   revised evidence is needed after dependent work has started.
+
+4. Reconcile after `run advance` returns `run_complete` or after the
+   operator ends work on the run and confirms that no attempt is active.
+   Resolve interrupted attempts under the existing recovery procedure.
+   Compare task IDs with the recorded attempt outcomes, integrated revision,
+   and applicable test, review, and gate evidence. Mark only tasks whose
+   acceptance criteria and applicable gates are verified. Update the
+   separate OpenSpec `tasks.md` before any archive action. Keep the original
+   snapshot and saved run evidence intact.
+
+Saved runs keep their recorded mappings. If a saved run mapped `tasks.md`
+as `implementation-tasks`, or independently recorded it as evidence under
+another binding, preserve that path and its bytes too. Reconcile progress
+in a separate editable tracker. Create a fresh run with distinct bindings
+for revised work. Defer any archive that would move an original still
+bound to a saved run. A `--change-ref` supplies a reference in the prompt.
+File evidence comes from the artifact mapping.
+
 ### Review and decide a gate
 
 Read the original files or Git revisions listed in the gate inspection. Copy its `review_id` after reviewing that evidence. Run `approve` or `reject` with that ID.
@@ -122,7 +257,7 @@ request = ExecutionRequest(
     prompt="Summarize the architecture described in harness/README.md.",
     cwd=Path.cwd(),
     timeout_seconds=60,
-    model=None,  # Use the configured default, or supply "provider/model".
+    model=None,  # Let OpenCode select the model for the role.
 )
 result = OpenCodeAdapter().execute(request)
 print(f"{result.status.value} in {result.duration_seconds:.2f}s")
@@ -170,6 +305,50 @@ Captured output can consume unbounded temporary storage and memory. Bounded
 output capture and resource limits are required before unattended or concurrent
 agent execution.
 
+## Model routing
+
+For supervised advances, the saved workflow stage supplies a role and the
+adapter passes it to OpenCode as `--agent`. The checked-in
+[OpenCode configuration](../opencode.jsonc) sets `deepseek/deepseek-flash`
+as the project-wide default and configures each workflow role as follows.
+
+| Role | Model | Configured variant |
+| --- | --- | --- |
+| `product-analyst` | `openai/gpt-6.2-sol` | `medium` |
+| `ux-ui-designer` | `openai/gpt-6.3-astra` | `high` |
+| `architect` | `openai/gpt-6.2-sol` | `high` |
+| `planner` | `openai/gpt-6.2-sol` | `medium` |
+| `frontend-developer` | `deepseek/deepseek-flash` | |
+| `backend-developer` | `deepseek/deepseek-flash` | |
+| `qa-engineer` | `deepseek/deepseek-flash` | |
+| `code-reviewer` | `openai/gpt-6.2-sol` | `high` |
+| `design-reviewer` | `openai/gpt-6.2-sol` | `medium` |
+| `security-reviewer` | `openai/gpt-6.3-astra` | `high` |
+| `release-engineer` | `deepseek/deepseek-flash` | |
+
+Variants are provider-specific reasoning settings. The four DeepSeek
+roles leave the variant unset and use OpenCode's behavior for that model.
+These are configured selections. Model availability and supported
+variants depend on the connected provider and account.
+
+- For supervised runs, change the selected role's `model` or `variant` in
+  the trusted target project's effective OpenCode configuration. The
+  top-level model is a default and changing it alone leaves explicit role
+  selections in place. Set the intended configuration before execution
+  and keep it stable during the run.
+- For one standalone Python request, set `ExecutionRequest.model` to a
+  `provider/model` ID. The adapter forwards it as `--model`. With `None`,
+  OpenCode resolves the role and defaults from its effective configuration.
+  The Python request has no separate variant field.
+- For direct OpenCode use outside the harness, `opencode run` accepts
+  `--model` and `--variant`. See the [OpenCode model documentation](https://opencode.ai/docs/models/)
+  and [OpenCode 1.19.6 run command](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/run.ts).
+
+The supervised `run advance` CLI has no per-stage model or variant flag.
+The workflow has no complexity classification or automatic escalation.
+Tasks of different complexity assigned to the same role use the same
+configured selection. Complexity-based routing remains a roadmap item.
+
 ## OpenCode CLI qualification
 
 The offline probes used OpenCode **1.19.6**. Python found `opencode` in the
@@ -208,8 +387,19 @@ Malformed recognized events cannot contribute response text or session metadata.
 - `outputs` names artifacts produced by the stage. Integration identifies the revision containing all applicable implementation work. QA and reviews use that revision, and the quality gate requires their applicable results before release verification.
 - `modifies_source` identifies stages that modify the shared source tree. `type` is `agent`, `approval`, or `deterministic_gate`.
 
-Run the tests from the repository root.
+## Offline verification
+
+From the repository root, with the verified Linux CLIs on `PATH`, run:
 
 ```sh
+OPENSPEC_TELEMETRY=0 openspec list --json
+OPENSPEC_TELEMETRY=0 openspec validate --all --strict --no-interactive
 python3 -m unittest discover -v
 ```
+
+The suite uses fixtures for agent execution. Its effective reviewer
+configuration test uses `opencode agent list` in an isolated temporary
+project. It disables model catalog fetching, auto-updates, and default
+plugins, and submits no prompt. It skips when the qualified Linux
+OpenCode version is unavailable. Check the test output for a skip when
+qualifying a workstation.

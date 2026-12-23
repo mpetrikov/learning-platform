@@ -19,12 +19,15 @@ Turn the change artifacts into ordered, verifiable work with explicit dependenci
 
 ## Expected outputs
 
-- An OpenSpec task list with dependencies, direct artifact references, verification steps, and gate status or prerequisites.
+- An implementation task plan with stable task IDs, dependencies, direct artifact references, verification steps, and gate status or prerequisites.
+- For direct OpenSpec work, write the plan in the change's task tracker.
+- In supervised execution, publish the plan to the mapped `implementation-tasks` output supplied in `expected_file_outputs`. Use the IDs of corresponding OpenSpec tasks where available so the operator can reconcile them later. The mapped file becomes the run's original task snapshot.
 
 ## Constraints
 
 - Do not implement tasks, substitute summaries for source links, or mark work complete based on the plan alone.
 - Do not make implementation eligible while a required input or human approval is missing.
+- During a supervised run, preserve the OpenSpec task tracker and all previously recorded evidence. The operator reconciles progress after the run closes.
 
 ## Completion criteria
 

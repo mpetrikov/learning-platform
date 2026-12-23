@@ -32,6 +32,21 @@
 - Summaries must not replace original source artifacts.
 - Changes to approved artifacts require revalidation of dependent work.
 
+### Supervised task handover
+
+Before creating a run, the operator maps `implementation-tasks` to a fresh,
+run-specific output path separate from the OpenSpec `tasks.md` tracker. After
+applicable approvals, the planner publishes the snapshot at that path. Once
+planning succeeds, the saved binding and recorded bytes are the original plan
+for implementation, integration, and QA. Every stage preserves that evidence.
+
+The run records stage and attempt outcomes. Developers and QA record task-level
+results and blockers in their mapped verification reports. After the run
+closes, the operator reconciles the separate OpenSpec task tracker against
+verified outcomes before archiving. Preserve any task file independently bound
+as evidence. Follow the existing approval and invalidation rules if the plan
+or its inputs change. See the [operator procedure](../README.md#implementation-task-lifecycle).
+
 ## Approval Gates
 
 - Requirements approval must complete before UX/UI design or architecture begins.

@@ -6,7 +6,7 @@
 - Review relevant specifications before implementation.
 - Obtain approval for significant architectural decisions before implementation.
 - Implement changes incrementally.
-- Keep OpenSpec tasks synchronized with actual implementation progress.
+- Keep OpenSpec tasks synchronized with verified implementation progress. During a supervised run, record progress in the run state and mapped verification reports. The operator reconciles the editable OpenSpec `tasks.md` after the run closes. Preserve all bound task evidence.
 - Validate the implementation before archiving a change.
 
 ## Architecture
