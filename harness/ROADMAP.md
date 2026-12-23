@@ -64,17 +64,27 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
   `openai/gpt-6.2-sol` with variant `medium`. The three published
   Requirements artifacts matched their saved paths and hashes.
 
-  The independent resume check restored the replacement run through the Harness
-  CLI and verified persisted state, artifact provenance, approval receipts, and
-  Backend readiness. Progress is 5/12 active SDLC stages, 3/7 agent stages, and
-  2/3 human approvals. Backend Implementation is ready with zero attempts.
-  The next authorized Backend advance will verify continuation of execution.
+  The independent resume check verified persisted state and Backend readiness.
+  A later Backend advance verified cross-process execution continuation.
+  Live OpenAI execution with OAuth configured and live DeepSeek execution
+  were verified. Backend Implementation and Testing succeeded. Integration
+  published the authoritative diff, which matched the independent Git diff.
+  The live controlled publisher validated the OpenAI reviewer response and
+  published both original review artifacts.
 
-  F-E2E-01 (Medium) tracks human approval feedback propagation. F-E2E-02
-  (Low) tracks the planner assigning diff publication to Code Review when
-  the execution contract assigns it to Integration. Both findings are
-  deferred and non-blocking for this run. Canonical OpenSpec lifecycle
-  integration remains unverified.
+  Product Code Review failed with two blocking P2 findings covering SQLite
+  schema compatibility and handling of deeply nested JSON. The deterministic
+  Quality Gate ran and recorded a failed attempt with CLI exit code 1 because
+  the review result was false. It published no positive evidence. Release and
+  Release Approval remain pending. The E2E is blocked by the product result.
+
+  Retries and Feedback Loops are required for in-run remediation. The current
+  run cannot route findings to Backend, retry implementation and Integration,
+  or supersede QA and review evidence for a new revision.
+
+  F-E2E-01 (approval feedback propagation), F-E2E-02 (planner handoff
+  ownership), and F-E2E-03 (stale artifact mapping visibility) remain deferred.
+  Canonical OpenSpec lifecycle integration remains unverified.
 - [ ] Retries and feedback loops.
 
 #### Deferred work
