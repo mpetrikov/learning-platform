@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from harness.artifacts import capture_files, publish_new_file
 from harness.checks import SDLC_CHECKS
@@ -38,7 +39,7 @@ class ReviewerPublicationTests(unittest.TestCase):
         self.git("init", "-q")
         for path in ("source.py", "test_source.py", "approved.md"):
             (self.root / path).write_text(f"Original {path}\n")
-        (self.root / ".gitignore").write_text(".harness/\nrecords/\n")
+        (self.root / ".gitignore").write_text(".harness/\nrecords/\nreview-diffs/\n")
         self.git("add", ".")
         self.git("commit", "-qm", "Baseline")
         self.baseline = self.git("rev-parse", "HEAD")
@@ -50,17 +51,22 @@ class ReviewerPublicationTests(unittest.TestCase):
             cwd=self.root, check=True, capture_output=True, text=True, timeout=10,
         ).stdout.strip()
 
-    def create(self, *names, quality=False, bindings=None):
+    def review_plan(self, *names, quality=False, bindings=None, producer=True, consumer=True, legacy=False):
         stages = [stage("integration", "deterministic_gate", inputs=("source-baseline",),
-                        outputs=("integrated-revision",))]
+                        outputs=("integrated-revision", "code-review-diff") if producer else ("integrated-revision",))]
         mapping = {
             "source-baseline": REVISION, "integrated-revision": REVISION,
             "approved": files("approved.md"), "source": files("source.py"), "unit-tests": files("test_source.py"),
         }
+        if producer:
+            mapping["code-review-diff"] = files(f"review-diffs/{uuid4().hex}.diff")
         for name in (("testing",) if quality else ()) + names:
             original = self.workflow[name]
+            inputs = ("integrated-revision", "approved")
+            if name == "code-review" and consumer:
+                inputs += ("code-review-diff",)
             stages.append(replace(original, dependencies=("integration",), conditional_dependencies={},
-                                  required_artifacts=("integrated-revision", "approved")))
+                                  required_artifacts=inputs, output_contract=None if legacy else original.output_contract))
             for artifact in original.outputs:
                 extension = "json" if artifact.endswith("-result") or artifact == "test-results" else "md"
                 mapping[artifact] = files(f"records/{artifact}.{extension}")
@@ -70,7 +76,11 @@ class ReviewerPublicationTests(unittest.TestCase):
                                 outputs=("quality-gate-evidence",), dependencies=("testing", *names)))
             mapping["quality-gate-evidence"] = files("records/quality.json")
         stages.append(stage("next", dependencies=(stages[-1].id,)))
-        run = self.store.create(plan(*stages), artifact_mapping={**mapping, **(bindings or {})})
+        return plan(*stages), {**mapping, **(bindings or {})}
+
+    def create(self, *names, **options):
+        review_plan, mapping = self.review_plan(*names, **options)
+        run = self.store.create(review_plan, artifact_mapping=mapping)
         result = self.runner.advance(run.id)
         self.assertEqual((result.status, result.stage_id), (AdvanceStatus.COMPLETED, "integration"), result)
         self.adapter.reset_mock(side_effect=True)
@@ -84,9 +94,10 @@ class ReviewerPublicationTests(unittest.TestCase):
         self.assertEqual(record.status, StageStatus.IN_PROGRESS)
         self.assertEqual(request.role, f"{name}er")
         message = json.loads(request.prompt.split("\n\n", 1)[1])
-        self.assertEqual(message["original_inputs"], {
-            "integrated-revision": self.baseline, "approved": run.artifact_mapping["approved"]["paths"],
-        })
+        expected_inputs = {"integrated-revision": self.baseline, "approved": run.artifact_mapping["approved"]["paths"]}
+        if name == "code-review":
+            expected_inputs["code-review-diff"] = run.artifact_mapping["code-review-diff"]["paths"]
+        self.assertEqual(message["original_inputs"], expected_inputs)
         self.assertEqual(message["stage"], name)
         self.assertEqual(message.keys(), {"stage", "change_references", "original_inputs", "review_response"})
         findings, result = f"{name}-findings", f"{name}-result"
@@ -199,7 +210,12 @@ class ReviewerPublicationTests(unittest.TestCase):
             }
             for problem, binding in cases.items():
                 with self.subTest(role=name, problem=problem):
-                    run = self.create(name, bindings={findings: binding, "another-review-result": files(foreign)})
+                    run = self.create(name)
+                    # Integration also checks artifact mappings. Set the unsafe binding
+                    # after integration to exercise the reviewer boundary directly.
+                    mapping = {**run.artifact_mapping, findings: binding, "another-review-result": files(foreign)}
+                    with closing(sqlite3.connect(self.store.database_path)) as db, db:
+                        db.execute("UPDATE runs SET artifact_mapping = ? WHERE id = ?", (json.dumps(mapping), run.id))
                     blocked = self.runner.advance(run.id)
                     self.assertIs(blocked.status, AdvanceStatus.BLOCKED, blocked)
                     self.assertIsNone(blocked.attempt_id)
@@ -390,9 +406,31 @@ class ReviewerPublicationTests(unittest.TestCase):
                                                   prior_work_stopped=True, stop_run=True)
                     self.adapter.execute.assert_called_once()
 
+    def test_new_sdlc_plan_rejects_incomplete_diff_handoff(self):
+        for producer, consumer in ((False, True), (True, False), (False, False)):
+            with self.subTest(producer=producer, consumer=consumer):
+                review_plan, mapping = self.review_plan("code-review", producer=producer, consumer=consumer)
+                with self.assertRaisesRegex(RunStateError, "code-review-diff"):
+                    self.store.create(review_plan, artifact_mapping=mapping)
+                self.assertFalse(self.store.database_path.exists())
+
+    def test_new_run_cannot_use_revision_only_legacy_plan(self):
+        review_plan, mapping = self.review_plan("code-review", producer=False, consumer=False, legacy=True)
+        with self.assertRaisesRegex(RunStateError, "code-review-diff"):
+            self.store.create(review_plan, artifact_mapping=mapping)
+        self.assertFalse(self.store.database_path.exists())
+
+    def test_generic_plan_can_use_revision_only_integration(self):
+        run = self.create(producer=False)
+        self.assertEqual(run.plan[0].outputs, ("integrated-revision",))
+        self.adapter.execute.return_value = ExecutionResult(ExecutionStatus.SUCCESS, 0.1)
+        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+
     def test_saved_legacy_plan_keeps_direct_file_contract(self):
         name = "code-review"
-        run = self.create(name)
+        # Seed a revision-only snapshot using the creation behavior before Stage 4.
+        with patch("harness.run_state._validate_new_sdlc_plan"):
+            run = self.create(name, producer=False, consumer=False, legacy=True)
         with closing(sqlite3.connect(self.store.database_path)) as db, db:
             encoded, = db.execute("SELECT plan FROM runs WHERE id = ?", (run.id,)).fetchone()
             old_plan = json.loads(encoded)

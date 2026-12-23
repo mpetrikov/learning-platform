@@ -48,6 +48,14 @@ Document the verified WSL2 and POSIX local filesystem setup, Python 3.12, Git, N
 
 Track the original Herdr smoke procedure separately in the active adapter change. Keep adapter qualification and implementation outside this chain.
 
+### Stage 4. Enforce the SDLC plan contract at run creation
+
+The [follow-up review](review-astra-foundation-followup.md) confirmed M4 at revision `412c5b6`. A newly created plan could retain the SDLC Code Reviewer while omitting either side of the diff handoff.
+
+Use the canonical `code-review` stage and `code-reviewer` role together to identify the SDLC review contract. At the common run creation boundary, require a deterministic `integration` dependency that uniquely produces `code-review-diff` and `integrated-revision`. Require the review stage to consume both. Validate the effective inputs after resolving active conditional dependencies. Generic plans outside this stage contract retain their existing behavior.
+
+Apply the check before persisting a new run. Keep the saved-plan reader and SQLite schema unchanged so historical revision-only runs retain their original contracts and evidence rules.
+
 ## Risks / Trade-offs
 
 Reviewer responses can be malformed or incomplete. Fail the stage clearly without inventing a passing report. The strict output contract must be tested with fixtures without a model. Review artifacts and diff files must stay out of the integrated checkout's tracked contents. The E2E operator must provide evidence for visual and interaction states when a design review needs it. Offline validation cannot establish provider entitlement or model behavior. A live supervised run remains a later step.

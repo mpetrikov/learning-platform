@@ -51,3 +51,17 @@ The supervised workflow SHALL preserve the planner's bound task evidence for dep
 
 - **WHEN** a run closes and the operator reconciles OpenSpec tasks
 - **THEN** verified outcomes SHALL determine task completion and the original bound implementation plan SHALL remain unchanged.
+
+### Requirement: Validate the SDLC review handoff at run creation
+
+Every new supervised plan with the SDLC Code Reviewer stage (`code-review` with role `code-reviewer`) SHALL depend on the deterministic Integration stage for `code-review-diff` and `integrated-revision`. Integration SHALL be the sole producer of both artifacts and Code Reviewer SHALL require both as effective inputs. This requirement applies at the shared run creation boundary. Generic plans outside the SDLC review contract SHALL retain their existing behavior.
+
+#### Scenario: Reject an incomplete new SDLC plan
+
+- **WHEN** any caller creates a supervised SDLC run with a missing producer or consumer side of the handoff
+- **THEN** run creation SHALL fail before persisting the plan, including when the plan was built from a historical definition.
+
+#### Scenario: Load historical SDLC evidence
+
+- **WHEN** an existing revision-only SDLC run is opened
+- **THEN** Harness SHALL retain its persisted contract and apply its original evidence rules.

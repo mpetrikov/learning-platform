@@ -549,6 +549,26 @@ def _save_plan(plan: Plan) -> str:
     return encoded
 
 
+def _validate_new_sdlc_plan(stages: tuple[PlannedStage, ...]) -> None:
+    by_id = {stage.id: stage for stage in stages}
+    review = by_id.get("code-review")
+    if review is None or review.role != "code-reviewer":
+        return
+
+    integration = by_id.get("integration")
+    handoff = {"code-review-diff", "integrated-revision"}
+    if (
+        integration is None or integration.kind != "deterministic_gate"
+        or "integration" not in review.dependencies
+        or not handoff.issubset(integration.outputs)
+    ):
+        raise RunStateError("SDLC code review requires Integration to produce code-review-diff and integrated-revision")
+    if any(handoff.intersection(stage.outputs) for stage in stages if stage is not integration):
+        raise RunStateError("Integration must be the sole producer of code-review-diff and integrated-revision")
+    if not handoff.issubset(review.required_artifacts):
+        raise RunStateError("SDLC code review must require code-review-diff and integrated-revision")
+
+
 class RunStore:
     """Keep every run for one canonical project in a single SQLite database."""
 
@@ -777,6 +797,7 @@ class RunStore:
     ) -> RunSnapshot:
         encoded_plan = _save_plan(plan)
         stages, _ = _read_plan(encoded_plan)
+        _validate_new_sdlc_plan(stages)
         encoded_mapping = _dumps(dict(artifact_mapping))
         refs = list(change_refs)
         _strings(refs)

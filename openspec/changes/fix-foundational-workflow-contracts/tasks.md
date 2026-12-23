@@ -19,3 +19,9 @@ Apply this plan after the maintainer approves the design. Use the two delta spec
 - [x] 3.1 Update shared, planner, developer, and operator instructions to freeze the mapped implementation plan and reconcile the editable task list against verified outcomes after the run closes. Document mapping, ownership, evidence boundaries, and saved-run handling. Check the documented example against a representative offline run.
 - [x] 3.2 Add reproducible environment setup, version checks, non-interactive CLI discovery, safe authentication, and a complete description of the current role-based model and variant policy. Explain the standalone model override and current supervised complexity routing limits.
 - [x] 3.3 Run the full offline suite, workflow scope matrix, qualified effective configuration checks, strict OpenSpec validation, and Git diff checks. Confirm only in-scope changes and preserve existing CRLF differences.
+
+## 4. SDLC plan contract enforcement (M4)
+
+- [x] 4.1 Enforce both sides of the original diff handoff for new supervised SDLC runs at the shared creation boundary. Preserve historical reads and generic plans.
+- [x] 4.2 Verify missing handoff variants, historical creation and loading, modern execution, generic plans, and the full scope and mode matrix.
+- [x] 4.3 Run full offline tests, strict OpenSpec validation, and Git diff checks. Record results in the roadmap.

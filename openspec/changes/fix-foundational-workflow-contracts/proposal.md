@@ -9,6 +9,7 @@ The [foundation review](review-astra-foundation.md) found that the OpenCode revi
 - Stage 1 (H1): Keep reviewer tools read-only. Let reviewers submit findings and a result through their current stage response. Harness validates and publishes only that reviewer's two mapped outputs.
 - Stage 2 (M1, M2): Give code review deterministic evidence for the full baseline-to-candidate diff. Include the original design system when planning UI work.
 - Stage 3 (M3, L1, L2): Define the immutable implementation task plan, progress reconciliation, repeatable setup, authentication, and current model routing.
+- Stage 4 (M4): Enforce the authoritative diff handoff when creating new supervised SDLC runs while preserving saved contracts.
 - Track L3 in [the existing Herdr adapter change](../add-herdr-execution-adapter/tasks.md).
 
 ## Capabilities
