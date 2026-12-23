@@ -1,4 +1,7 @@
-# Harness development roadmap
+# ai-harness development roadmap
+
+Harness provides infrastructure for controlled AI execution. SDLC Harness is
+its first specialized workflow, for software development.
 
 ## Completed
 
@@ -110,8 +113,18 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 
 9. Quality gates and CI/CD.
 10. Harness observability and LLM cost tracking.
-11. Learning platform requirements and architecture.
-12. Python execution environment MVP.
+
+## Future directions
+
+- **Harness Core extraction.** Extract shared execution, artifact, run state,
+  and approval infrastructure from the SDLC workflow.
+- **Content Harness.** Define a specialized workflow for content production.
+- **Agent Development Harness.** Define a specialized workflow for agent
+  development, evaluation, and optimization.
+
+These directions are roadmap items for future planning. See the separate
+[Learning Platform product roadmap](../docs/learning-platform-roadmap.md)
+for the two milestones carried forward to the future product repository.
 
 ## Architectural requirements
 

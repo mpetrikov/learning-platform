@@ -1,11 +1,11 @@
-# Development harness
+# ai-harness operator guide
 
 ## Environment setup
 
-Run the harness inside Ubuntu on WSL2, with the checkout and target project
-on a local Linux filesystem, for example under `~/projects`. The run store
-uses POSIX file locks and SQLite. Keep active run state on the Linux
-filesystem, outside Windows-mounted and network filesystems. Check the
+Run Harness inside Ubuntu on WSL2, with the checkout and target project
+on a local Linux filesystem. Run `python3 -m harness` from the checkout root.
+The run store uses POSIX file locks and SQLite. Keep active run state on the
+Linux filesystem, outside Windows-mounted and network filesystems. Check the
 distribution and its WSL mode with `wsl -l -v` from Windows PowerShell.
 See [Microsoft's WSL installation instructions](https://learn.microsoft.com/en-us/windows/wsl/install).
 
