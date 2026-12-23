@@ -17,6 +17,22 @@
 - Keep business logic independent of infrastructure where practical.
 - Document significant architectural decisions.
 
+## Pre-release development policy
+
+The project is currently in pre-release development and has no production consumers requiring backward compatibility.
+
+- Breaking changes are allowed.
+- Backward compatibility is not required.
+- Internal APIs, CLI contracts, database schemas, artifact formats, and workflow contracts may be redesigned or replaced.
+- Remove obsolete implementations instead of maintaining compatibility layers.
+- Do not introduce migrations, legacy adapters, deprecated interfaces, or compatibility branches unless explicitly requested.
+- Existing test runs may be abandoned and recreated using the current architecture.
+- Prefer the simplest correct architecture over preserving previous design decisions.
+- Preserve correctness, security, integrity, and test coverage for the current contract.
+- Do not silently delete existing user data or historical test evidence.
+
+This policy remains in effect until an explicit decision to establish a stable release and backward compatibility guarantees.
+
 ## Code Quality
 
 - Write readable, type-safe and testable code.

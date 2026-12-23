@@ -78,14 +78,27 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
   the review result was false. It published no positive evidence. Release and
   Release Approval remain pending. The E2E is blocked by the product result.
 
-  Retries and Feedback Loops are required for in-run remediation. The current
-  run cannot route findings to Backend, retry implementation and Integration,
-  or supersede QA and review evidence for a new revision.
+  The recorded run remains historical test evidence. After the supervised
+  lifecycle and worker boundary are verified, run a fresh real-provider E2E
+  from Requirements with new approvals and artifacts.
 
-  F-E2E-01 (approval feedback propagation), F-E2E-02 (planner handoff
-  ownership), and F-E2E-03 (stale artifact mapping visibility) remain deferred.
-  Canonical OpenSpec lifecycle integration remains unverified.
-- [ ] Retries and feedback loops.
+  F-E2E-01 (approval feedback propagation) and F-E2E-02 (planner handoff
+  ownership) remain deferred. Canonical OpenSpec lifecycle integration
+  remains unverified.
+
+- [ ] [Supervised retries and feedback loops](../openspec/changes/add-supervised-retries-and-feedback-loops/proposal.md). Human architecture approval granted for Revision 4. Architecture complete with all 18 implementation tasks open.
+  - [ ] Validate scoped plan admission and derive authority from the current canonical SQLite schema.
+    Stage 1 acceptance requires independent review of SQLite WAL recovery and both paired acceptance scenarios.
+  - [ ] Qualify restricted workers and seal attempt-specific production evidence.
+    Worker isolation qualification is mandatory before live dispatch.
+  - [ ] Add effect holds, bounded technical retry and explicit recovery.
+  - [ ] Validate complete QA and review results and expose read-only remediation eligibility.
+  - [ ] Authorize remediation atomically, check the full owned delta, and require fresh candidate evidence through Release Approval.
+  - [ ] Add operator CLI inspection, authorization and resolution.
+  - [ ] Verify the current lifecycle with deterministic offline fixtures.
+
+  The design addresses F-E2E-03 through trusted bindings and the original
+  artifact index. Integration retains ownership of the authoritative diff.
 
 #### Deferred work
 
