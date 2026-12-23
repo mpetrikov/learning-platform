@@ -29,6 +29,20 @@ class WorkflowValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate stage identifier 'requirements'"):
             validate_workflow(self.definition, self.roles)
 
+    def test_preserves_sdlc_contract_independently_of_workflow_name(self):
+        self.definition["name"] = "generic"
+        workflow = validate_workflow(self.definition, self.roles)
+        self.assertEqual({stage.workflow_contract for stage in workflow}, {"sdlc"})
+        for mode in MODES:
+            self.assertEqual(build_plan(workflow, mode).workflow_contract, "sdlc")
+
+    def test_rejects_unknown_contract_declaration(self):
+        for unknown in ("other", "", None, []):
+            with self.subTest(contract=unknown):
+                self.definition["workflow_contract"] = unknown
+                with self.assertRaisesRegex(ValueError, "Unknown workflow contract"):
+                    validate_workflow(self.definition, self.roles)
+
     def test_rejects_unknown_dependency(self):
         self.stages["architecture"]["dependencies"].append("missing")
         with self.assertRaisesRegex(ValueError, "architecture.*unknown dependencies: missing"):

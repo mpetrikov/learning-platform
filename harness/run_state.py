@@ -18,7 +18,7 @@ from uuid import uuid4
 from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_file
 from .execution import ExecutionStatus, validate_execution_evidence
 from .planning import Plan
-from .workflow import REVIEW_RESPONSE, STAGE_TYPES, validate_output_contract
+from .workflow import GENERIC_CONTRACT, REVIEW_RESPONSE, SDLC_CONTRACT, STAGE_TYPES, validate_output_contract
 
 if TYPE_CHECKING:
     from .approval_evidence import ApprovalReview
@@ -549,11 +549,42 @@ def _save_plan(plan: Plan) -> str:
     return encoded
 
 
-def _validate_new_sdlc_plan(stages: tuple[PlannedStage, ...]) -> None:
+# These identifiers have SDLC semantics even in plans built directly through the Python API.
+_SDLC_STAGE_IDS = frozenset({"code-review", "quality-gate", "release-approval"})
+_SDLC_ARTIFACTS = frozenset({"code-review-findings", "code-review-result", "quality-gate-evidence"})
+
+
+def _classify_workflow(plan: Plan) -> str:
+    stages = tuple(stage for group in plan.groups for stage in group) + plan.skipped
+    declarations = [plan.workflow_contract, *(stage.workflow_contract for stage in stages)]
+    for declaration in declarations:
+        if declaration is not None and declaration not in (SDLC_CONTRACT, GENERIC_CONTRACT):
+            raise RunStateError(f"Unknown workflow contract: {declaration!r}")
+
+    sdlc = SDLC_CONTRACT in declarations or any(
+        stage.id in _SDLC_STAGE_IDS
+        or stage.role == "code-reviewer"
+        or not _SDLC_ARTIFACTS.isdisjoint(stage.outputs)
+        or not _SDLC_ARTIFACTS.isdisjoint(stage.required_artifacts)
+        or any(not _SDLC_ARTIFACTS.isdisjoint(inputs) for inputs in stage.conditional_dependencies.values())
+        for stage in stages
+    )
+    if sdlc and GENERIC_CONTRACT in declarations:
+        raise RunStateError("Generic workflow declaration conflicts with the SDLC contract")
+    return SDLC_CONTRACT if sdlc else GENERIC_CONTRACT
+
+
+def _validate_new_sdlc_plan(stages: tuple[PlannedStage, ...], plan: Plan) -> None:
+    for stage in (*stages, *plan.skipped):
+        if (stage.id == "code-review") != (stage.role == "code-reviewer"):
+            raise RunStateError("SDLC Code Review must use stage code-review with role code-reviewer")
+
     by_id = {stage.id: stage for stage in stages}
     review = by_id.get("code-review")
-    if review is None or review.role != "code-reviewer":
-        return
+    if review is None:
+        raise RunStateError("SDLC workflow requires an active code-review stage")
+    if review.kind != "agent" or review.modifies_source:
+        raise RunStateError("SDLC Code Review must be a read-only agent")
 
     integration = by_id.get("integration")
     handoff = {"code-review-diff", "integrated-revision"}
@@ -795,9 +826,11 @@ class RunStore:
     def create(
         self, plan: Plan, *, artifact_mapping: Mapping[str, object], change_refs: Sequence[str] = (),
     ) -> RunSnapshot:
+        workflow_contract = _classify_workflow(plan)
         encoded_plan = _save_plan(plan)
         stages, _ = _read_plan(encoded_plan)
-        _validate_new_sdlc_plan(stages)
+        if workflow_contract == SDLC_CONTRACT:
+            _validate_new_sdlc_plan(stages, plan)
         encoded_mapping = _dumps(dict(artifact_mapping))
         refs = list(change_refs)
         _strings(refs)

@@ -65,8 +65,10 @@ class ReviewerPublicationTests(unittest.TestCase):
             inputs = ("integrated-revision", "approved")
             if name == "code-review" and consumer:
                 inputs += ("code-review-diff",)
+            # These fixtures can also exercise a reviewer in a standalone orchestration plan.
             stages.append(replace(original, dependencies=("integration",), conditional_dependencies={},
-                                  required_artifacts=inputs, output_contract=None if legacy else original.output_contract))
+                                  required_artifacts=inputs, output_contract=None if legacy else original.output_contract,
+                                  workflow_contract=None))
             for artifact in original.outputs:
                 extension = "json" if artifact.endswith("-result") or artifact == "test-results" else "md"
                 mapping[artifact] = files(f"records/{artifact}.{extension}")
@@ -413,6 +415,57 @@ class ReviewerPublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RunStateError, "code-review-diff"):
                     self.store.create(review_plan, artifact_mapping=mapping)
                 self.assertFalse(self.store.database_path.exists())
+
+    def test_inconsistent_reviewer_identity_cannot_disable_sdlc_validation(self):
+        for stage_id, role in (("code-reveiw", "code-reviewer"), ("code-review", "security-reviewer")):
+            with self.subTest(stage_id=stage_id, role=role):
+                review = stage(stage_id)
+                malformed = replace(review, role=role)
+                with self.assertRaisesRegex(RunStateError, "must use stage code-review with role code-reviewer"):
+                    self.store.create(plan(malformed), artifact_mapping={})
+                self.assertFalse(self.store.database_path.exists())
+
+    def test_missing_or_skipped_code_review_is_rejected(self):
+        ordinary = stage("next")
+        review = replace(stage("code-review"), role="code-reviewer")
+        for candidate in (
+            replace(plan(ordinary), workflow_contract="sdlc"),
+            replace(plan(ordinary), skipped=(review,)),
+            plan(stage("quality-gate", "deterministic_gate")),
+            plan(stage("finish", inputs=("code-review-result",))),
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(RunStateError, "requires an active code-review"):
+                    self.store.create(candidate, artifact_mapping={})
+                self.assertFalse(self.store.database_path.exists())
+
+    def test_workflow_declarations_cannot_hide_sdlc_intent(self):
+        renamed = stage("code-reveiw")
+        stage_contract = replace(renamed, workflow_contract="sdlc")
+        for candidate, error in (
+            (replace(plan(renamed), workflow_contract="sdlc"), "requires an active code-review"),
+            (plan(stage_contract), "requires an active code-review"),
+            (replace(plan(stage_contract), workflow_contract="generic"), "conflicts"),
+            (replace(plan(stage("code-review")), workflow_contract="generic"), "conflicts"),
+            (plan(replace(stage("elsewhere"), role="code-reviewer", workflow_contract="generic")), "conflicts"),
+            (replace(plan(stage("renamed", outputs=("code-review-result",))), workflow_contract="generic"), "conflicts"),
+            (replace(plan(renamed), workflow_contract="unknown"), "Unknown workflow contract"),
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(RunStateError, error):
+                    self.store.create(candidate, artifact_mapping={})
+                self.assertFalse(self.store.database_path.exists())
+
+    def test_canonical_review_does_not_hide_a_second_reviewer_identity(self):
+        review_plan, mapping = self.review_plan("code-review")
+        alias = replace(stage("alias"), role="code-reviewer")
+        for candidate in (
+            replace(review_plan, groups=(*review_plan.groups, (alias,))),
+            replace(review_plan, skipped=(alias,)),
+        ):
+            with self.assertRaisesRegex(RunStateError, "must use stage code-review with role code-reviewer"):
+                self.store.create(candidate, artifact_mapping=mapping)
+            self.assertFalse(self.store.database_path.exists())
 
     def test_new_run_cannot_use_revision_only_legacy_plan(self):
         review_plan, mapping = self.review_plan("code-review", producer=False, consumer=False, legacy=True)

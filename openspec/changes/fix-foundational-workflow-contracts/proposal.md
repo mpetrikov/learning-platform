@@ -10,6 +10,7 @@ The [foundation review](review-astra-foundation.md) found that the OpenCode revi
 - Stage 2 (M1, M2): Give code review deterministic evidence for the full baseline-to-candidate diff. Include the original design system when planning UI work.
 - Stage 3 (M3, L1, L2): Define the immutable implementation task plan, progress reconciliation, repeatable setup, authentication, and current model routing.
 - Stage 4 (M4): Enforce the authoritative diff handoff when creating new supervised SDLC runs while preserving saved contracts.
+- Stage 5 (M4): Make SDLC classification fail closed at run creation, including when Code Review is renamed, re-roled, or missing.
 - Track L3 in [the existing Herdr adapter change](../add-herdr-execution-adapter/tasks.md).
 
 ## Capabilities

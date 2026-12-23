@@ -10,6 +10,9 @@ from pathlib import Path
 SCOPE_FLAGS = ("frontend", "backend", "ui-design", "security-sensitive")
 STAGE_TYPES = {"agent", "approval", "deterministic_gate"}
 HARNESS_DIR = Path(__file__).parent
+SDLC_WORKFLOW = HARNESS_DIR / "workflows" / "sdlc.json"
+SDLC_CONTRACT = "sdlc"
+GENERIC_CONTRACT = "generic"
 REVIEW_RESPONSE = "review-response-v1"
 REVIEW_STAGES = frozenset({"code-review", "design-review", "security-review"})
 
@@ -26,6 +29,7 @@ class Stage:
     outputs: tuple[str, ...]
     modifies_source: bool
     output_contract: str | None = None
+    workflow_contract: str | None = None
 
     def applies_to(self, scope: Collection[str]) -> bool:
         return not self.applies_when_any or any(flag in scope for flag in self.applies_when_any)
@@ -37,16 +41,22 @@ class Stage:
 
 
 def load_workflow(
-    path: Path = HARNESS_DIR / "workflows" / "sdlc.json",
+    path: Path = SDLC_WORKFLOW,
     roles_dir: Path = HARNESS_DIR / "roles",
 ) -> tuple[Stage, ...]:
     roles = {role.stem for role in roles_dir.glob("*.md") if role.is_file()}
-    return validate_workflow(json.loads(path.read_text(encoding="utf-8")), roles)
+    stages = validate_workflow(json.loads(path.read_text(encoding="utf-8")), roles)
+    if path.resolve() == SDLC_WORKFLOW.resolve() and stages[0].workflow_contract != SDLC_CONTRACT:
+        raise ValueError("The shipped SDLC workflow must declare the SDLC contract")
+    return stages
 
 
 def validate_workflow(data: object, roles: Collection[str]) -> tuple[Stage, ...]:
     if not isinstance(data, dict):
         raise ValueError("Workflow must be an object")
+    workflow_contract = data.get("workflow_contract")
+    if "workflow_contract" in data and workflow_contract not in (SDLC_CONTRACT, GENERIC_CONTRACT):
+        raise ValueError(f"Unknown workflow contract: {workflow_contract!r}")
     external = set(_string_list(data.get("external_artifacts"), "Workflow external_artifacts"))
     raw_stages = data.get("stages")
     if not isinstance(raw_stages, list) or not raw_stages:
@@ -55,7 +65,7 @@ def validate_workflow(data: object, roles: Collection[str]) -> tuple[Stage, ...]
     stages: dict[str, Stage] = {}
     artifacts = external.copy()
     for raw in raw_stages:
-        stage = _parse_stage(raw, roles)
+        stage = _parse_stage(raw, roles, workflow_contract)
         if stage.id in stages:
             raise ValueError(f"Duplicate stage identifier '{stage.id}'")
         if duplicates := artifacts.intersection(stage.outputs):
@@ -89,7 +99,7 @@ def validate_workflow(data: object, roles: Collection[str]) -> tuple[Stage, ...]
     return tuple(stages.values())
 
 
-def _parse_stage(raw: object, roles: Collection[str]) -> Stage:
+def _parse_stage(raw: object, roles: Collection[str], workflow_contract: str | None) -> Stage:
     if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"].strip():
         raise ValueError("Each stage must have a nonempty string identifier")
     label = f"Stage '{raw['id']}'"
@@ -131,6 +141,7 @@ def _parse_stage(raw: object, roles: Collection[str]) -> Stage:
         outputs=_string_list(raw.get("outputs"), f"{label} outputs"),
         modifies_source=modifies_source,
         output_contract=raw.get("output_contract"),
+        workflow_contract=workflow_contract,
     )
     validate_output_contract(stage.id, stage.kind, stage.role, stage.outputs, modifies_source, stage.output_contract)
     return stage

@@ -54,7 +54,7 @@ The supervised workflow SHALL preserve the planner's bound task evidence for dep
 
 ### Requirement: Validate the SDLC review handoff at run creation
 
-Every new supervised plan with the SDLC Code Reviewer stage (`code-review` with role `code-reviewer`) SHALL depend on the deterministic Integration stage for `code-review-diff` and `integrated-revision`. Integration SHALL be the sole producer of both artifacts and Code Reviewer SHALL require both as effective inputs. This requirement applies at the shared run creation boundary. Generic plans outside the SDLC review contract SHALL retain their existing behavior.
+Every new supervised SDLC plan SHALL include an active Code Review agent (`code-review` with role `code-reviewer`) that depends on the deterministic Integration stage for `code-review-diff` and `integrated-revision`. Integration SHALL be the sole producer of both artifacts and Code Reviewer SHALL require both as effective inputs. This requirement applies at the shared run creation boundary. Generic plans outside the SDLC review contract SHALL retain their existing behavior.
 
 #### Scenario: Reject an incomplete new SDLC plan
 
@@ -65,3 +65,27 @@ Every new supervised plan with the SDLC Code Reviewer stage (`code-review` with 
 
 - **WHEN** an existing revision-only SDLC run is opened
 - **THEN** Harness SHALL retain its persisted contract and apply its original evidence rules.
+
+### Requirement: Classify new supervised SDLC plans before validating their contract
+
+Harness SHALL classify new plans before validating the Integration handoff. The shipped workflow SHALL declare the SDLC contract and planning SHALL preserve it. Harness SHALL reject unknown or contradictory declarations before persistence.
+
+#### Scenario: Detect SDLC intent from a reserved marker
+
+- **WHEN** an active or skipped stage uses either Code Reviewer identifier, a reserved code review or quality gate artifact, or a reserved SDLC gate identifier
+- **THEN** Harness SHALL recognize SDLC intent regardless of the workflow name or declaration.
+
+#### Scenario: Reject an inconsistent or absent Code Review stage
+
+- **WHEN** a plan classified as SDLC lacks an active canonical Code Review agent or uses either Code Reviewer identifier inconsistently
+- **THEN** Harness SHALL reject creation before persistence.
+
+#### Scenario: Reject a conflicting generic declaration
+
+- **WHEN** a plan declares itself generic but retains any reserved SDLC marker
+- **THEN** Harness SHALL reject creation before persistence.
+
+#### Scenario: Create a generic orchestration run
+
+- **WHEN** a plan has no SDLC declaration or reserved SDLC marker
+- **THEN** Harness SHALL allow creation under the existing generic orchestration rules.

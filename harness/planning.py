@@ -13,6 +13,7 @@ MODES = ("opencode", "herdr")
 class Plan:
     groups: tuple[tuple[Stage, ...], ...]
     skipped: tuple[Stage, ...]
+    workflow_contract: str | None = None
 
 
 def build_plan(stages: Iterable[Stage], mode: str, scope: Collection[str] = ()) -> Plan:
@@ -20,6 +21,11 @@ def build_plan(stages: Iterable[Stage], mode: str, scope: Collection[str] = ()) 
         raise ValueError(f"Unknown execution mode '{mode}'. Choose from {', '.join(MODES)}")
     if unknown := set(scope).difference(SCOPE_FLAGS):
         raise ValueError(f"Unknown scope flags: {', '.join(sorted(unknown))}")
+
+    stages = tuple(stages)
+    declarations = {stage.workflow_contract for stage in stages if stage.workflow_contract is not None}
+    if len(declarations) > 1:
+        raise ValueError("Conflicting workflow contract declarations")
 
     active: dict[str, Stage] = {}
     skipped = []
@@ -42,7 +48,7 @@ def build_plan(stages: Iterable[Stage], mode: str, scope: Collection[str] = ()) 
         sorter.done(*finished)
         ready.difference_update(finished)
 
-    return Plan(tuple(groups), tuple(skipped))
+    return Plan(tuple(groups), tuple(skipped), next(iter(declarations), None))
 
 
 def _parallel_group(candidates: Iterable[Stage]) -> tuple[Stage, ...]:

@@ -52,9 +52,19 @@ Track the original Herdr smoke procedure separately in the active adapter change
 
 The [follow-up review](review-astra-foundation-followup.md) confirmed M4 at revision `412c5b6`. A newly created plan could retain the SDLC Code Reviewer while omitting either side of the diff handoff.
 
-Use the canonical `code-review` stage and `code-reviewer` role together to identify the SDLC review contract. At the common run creation boundary, require a deterministic `integration` dependency that uniquely produces `code-review-diff` and `integrated-revision`. Require the review stage to consume both. Validate the effective inputs after resolving active conditional dependencies. Generic plans outside this stage contract retain their existing behavior.
+Stage 4 used the canonical `code-review` stage and `code-reviewer` role together to identify the SDLC review contract. Stage 5 replaces this classification rule. At the common run creation boundary, require a deterministic `integration` dependency that uniquely produces `code-review-diff` and `integrated-revision`. Require the review stage to consume both. Validate the effective inputs after resolving active conditional dependencies. Generic plans outside this stage contract retain their existing behavior.
 
 Apply the check before persisting a new run. Keep the saved-plan reader and SQLite schema unchanged so historical revision-only runs retain their original contracts and evidence rules.
+
+### Stage 5. Fail-closed workflow classification
+
+The [Stage 4 review](review-astra-stage4.md) reproduced two cases where an inconsistent stage ID or agent role disabled the new-run check.
+
+Declare the SDLC contract in the workflow definition and carry it into plans. At run creation, classify plans before validating their effective handoff. Either reviewer identifier, the reserved code review report artifacts, or SDLC quality or release gate identifiers independently identify SDLC intent. Check active and skipped stages. An unknown or conflicting declaration fails. A generic declaration cannot override reserved SDLC identifiers. Display names do not affect classification.
+
+A supervised SDLC plan requires an active `code-review` agent with role `code-reviewer`. Reject any inconsistent use of either reviewer identifier, including in a skipped stage. Then enforce Stage 4's Integration handoff on the resolved plan. Standalone Integration and other plans without SDLC declarations or reserved markers can still use the generic API. A plan stripped of every SDLC declaration and reserved marker is indistinguishable from a generic plan.
+
+This check applies to creation only. The saved-plan format and schema stay the same.
 
 ## Risks / Trade-offs
 

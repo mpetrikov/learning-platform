@@ -25,3 +25,9 @@ Apply this plan after the maintainer approves the design. Use the two delta spec
 - [x] 4.1 Enforce both sides of the original diff handoff for new supervised SDLC runs at the shared creation boundary. Preserve historical reads and generic plans.
 - [x] 4.2 Verify missing handoff variants, historical creation and loading, modern execution, generic plans, and the full scope and mode matrix.
 - [x] 4.3 Run full offline tests, strict OpenSpec validation, and Git diff checks. Record results in the roadmap.
+
+## 5. Fail-closed workflow classification (M4)
+
+- [x] 5.1 Preserve the Stage 4 review and reproduce both identity bypasses. Define an explicit SDLC contract and classify plans separately from validating the effective handoff.
+- [x] 5.2 Reject missing, inconsistent, skipped, and misclassified reviews before persistence. Cover the previous M4 cases, modern SDLC plans, generic plans, and historical execution.
+- [x] 5.3 Run the complete offline suite, all 32 planning combinations, strict OpenSpec validation, and Git diff checks. Record the results in the roadmap.

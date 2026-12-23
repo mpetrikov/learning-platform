@@ -1,4 +1,5 @@
 {
+  "workflow_contract": "sdlc",
   "external_artifacts": ["change-request", "source-baseline", "design-system", "test-environment"],
   "stages": [
     {

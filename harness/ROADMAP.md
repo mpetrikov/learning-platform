@@ -36,6 +36,8 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 
 - [x] [SDLC plan contract enforcement](../openspec/changes/fix-foundational-workflow-contracts/tasks.md#4-sdlc-plan-contract-enforcement-m4). The [follow-up review](../openspec/changes/fix-foundational-workflow-contracts/review-astra-foundation-followup.md) confirmed M4 at `412c5b6`. New supervised SDLC runs must carry the original diff and integrated revision from Integration to Code Reviewer. Previously saved plans retain their original contracts. All 149 offline tests, all 32 scope and planning mode combinations, strict OpenSpec validation, and Git diff checks passed.
 
+- [x] [Fail-closed workflow classification](../openspec/changes/fix-foundational-workflow-contracts/tasks.md#5-fail-closed-workflow-classification-m4). The [Stage 4 review](../openspec/changes/fix-foundational-workflow-contracts/review-astra-stage4.md) reproduced both reviewer identity bypasses at `1af3764`. New runs reject missing or inconsistent Code Review stages and conflicting workflow declarations before persistence. Independent probes rejected both bypasses, the original M4 variants, and generic relabeling. A run created with `412c5b6` completed revision-only Integration and direct-file review without rewriting its persisted plan. All 155 offline tests, all 32 planning combinations, strict OpenSpec validation, and the scoped Git diff checks passed.
+
 #### Follow-up work
 
 - [ ] Run an end-to-end supervised OpenCode workflow with a real LLM provider.

@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -329,9 +329,15 @@ class GateProvenanceTests(unittest.TestCase):
 
     def create_quality_run(self, *, output="records/quality.json", bindings=None, indirect=False, approval=False):
         stages = [
-            stage("integration", "deterministic_gate", inputs=("source-baseline",), outputs=("integrated-revision",)),
-            *(stage(name, inputs=("integrated-revision",), outputs=(artifact,), dependencies=("integration",))
-              for name, artifact in REPORT_STAGES.items()),
+            stage("integration", "deterministic_gate", inputs=("source-baseline",),
+                  outputs=("integrated-revision", "code-review-diff")),
+            stage("testing", inputs=("integrated-revision",), outputs=(REPORT_STAGES["testing"],),
+                  dependencies=("integration",)),
+            replace(stage("code-review", inputs=("integrated-revision", "code-review-diff"),
+                          outputs=(REPORT_STAGES["code-review"],), dependencies=("integration",)),
+                    role="code-reviewer"),
+            *(stage(name, inputs=("integrated-revision",), outputs=(REPORT_STAGES[name],),
+                     dependencies=("integration",)) for name in ("design-review", "security-review")),
             stage("quality-gate", "deterministic_gate",
                   inputs=("integrated-revision", *REPORT_STAGES.values()), outputs=("quality-gate-evidence",),
                   dependencies=tuple(REPORT_STAGES)),
@@ -342,7 +348,7 @@ class GateProvenanceTests(unittest.TestCase):
         stages.append(stage("release", inputs=("test-results",), dependencies=(stages[-1].id,), outputs=release_outputs))
         mapping = {
             "source-baseline": REVISION, "integrated-revision": REVISION,
-            "quality-gate-evidence": files(output),
+            "quality-gate-evidence": files(output), "code-review-diff": files("records/review.diff"),
             **{artifact: files(f"records/{artifact}.json") for artifact in REPORT_STAGES.values()},
             **(bindings or {}),
         }
