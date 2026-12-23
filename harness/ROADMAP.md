@@ -43,11 +43,32 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 #### Follow-up work
 
 - [ ] Run an end-to-end supervised OpenCode workflow with a real LLM provider (milestone 8).
+  - [x] E2E preflight and implementation readiness.
+  - [x] Isolated test repository and environment preparation.
+  - [ ] Live supervised SDLC execution.
+  - [ ] Cross-process resume verification.
+  - [ ] Final product and execution integrity verification.
+  - [ ] E2E report and identified limitations.
+
+  Stage 1 and Stage 2 reached **READY WITH LIMITATIONS**. The original run
+  `0ea8e7be64d84bb086e7f9c9bccc461c` recorded Requirements attempt
+  `51229d47cade4b7fa591cd70c58fcb3c` as failed. In the live
+  environment, `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` prevented OpenAI
+  registration and caused model lookup to fail. The live resume script now
+  unsets the flag, including when inherited. A direct OpenCode diagnostic
+  returned `OK` on `openai/gpt-6.2-sol` with variant `medium`.
+
+  Replacement run `3a9d015ba762468c86561f2320d6f844` started with
+  12 pending stages and five skipped stages. Requirements attempt
+  `7762cb5a212e4c57a137615206692678` succeeded on
+  `openai/gpt-6.2-sol` with variant `medium`. The three published
+  Requirements artifacts matched their saved paths and hashes. Requirements
+  Approval is ready for human review. Eleven stages are pending.
 - [ ] Retries and feedback loops.
 
 #### Deferred work
 
-- [ ] Deferred execution hardening (M3). Add bounded subprocess output handling and resource limits before enabling unattended or concurrent agent execution.
+- [ ] Deferred execution hardening (M3). Add bounded subprocess output handling and resource limits before enabling unattended or concurrent agent execution. Preserve structured OpenCode execution errors, including error type and reference when supplied, in sanitized adapter evidence.
 - [ ] [Herdr execution adapter](../openspec/changes/add-herdr-execution-adapter/proposal.md).
 - [ ] Parallel SDLC execution and Git worktree isolation.
 
