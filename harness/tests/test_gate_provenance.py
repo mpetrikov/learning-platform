@@ -13,7 +13,7 @@ from harness.artifacts import ArtifactError, capture_files, publish_file
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
-from harness.run_state import RunStateError, RunStore, StageStatus
+from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
 
 
@@ -53,7 +53,7 @@ class GateProvenanceTests(unittest.TestCase):
         self.assertEqual(result.stage_id, name)
         self.assertIs(result.status, AdvanceStatus.COMPLETED, result.diagnostics)
 
-    def create_candidate_run(self, *, implementation=False):
+    def create_candidate_run(self, *, implementation=False, diff=None):
         stages = [stage("baseline", inputs=("source-baseline",))]
         mapping = {"source-baseline": REVISION, "integrated-revision": REVISION}
         inputs = ["source-baseline"]
@@ -64,10 +64,14 @@ class GateProvenanceTests(unittest.TestCase):
                                     dependencies=("baseline",)))
                 mapping.update({name: files(f"records/{name}") for name in outputs})
                 inputs.extend(outputs)
-        stages.append(stage("integration", "deterministic_gate", inputs=inputs, outputs=("integrated-revision",),
+        outputs = ("integrated-revision",)
+        if diff is not None:
+            outputs += ("code-review-diff",)
+            mapping["code-review-diff"] = files(diff)
+        stages.append(stage("integration", "deterministic_gate", inputs=inputs, outputs=outputs,
                             dependencies=tuple(item.id for item in stages)))
-        for name in ("qa", "review"):
-            stages.append(stage(name, inputs=("integrated-revision",), dependencies=("integration",)))
+        stages.append(stage("review", inputs=outputs, dependencies=("integration",)))
+        stages.append(stage("qa", inputs=("integrated-revision",), dependencies=("integration", "review")))
         run = self.store.create(plan(*stages), artifact_mapping=mapping)
         self.completed(run, "baseline")
         if implementation:
@@ -159,13 +163,14 @@ class GateProvenanceTests(unittest.TestCase):
 
     def test_integration_rejects_unrelated_commit_with_the_same_tree(self):
         self.new_project()
-        run = self.create_candidate_run(implementation=True)
+        run = self.create_candidate_run(implementation=True, diff="records/review.diff")
         self.commit_implementation()
         unrelated = self.git("commit-tree", "HEAD^{tree}", "-m", "Unrelated root")
         self.git("checkout", "-q", "--detach", unrelated)
         result = self.runner.advance(run.id)
         self.assertIs(result.status, AdvanceStatus.FAILED)
         self.assertIn("descend from the source baseline", result.diagnostics)
+        self.assertFalse((self.root / "records/review.diff").exists())
 
     def test_integration_rejects_candidate_missing_one_scopes_tests(self):
         self.new_project()
@@ -195,10 +200,132 @@ class GateProvenanceTests(unittest.TestCase):
         run = self.create_candidate_run(implementation=True)
         revision = self.commit_implementation()
         self.completed(run, "integration")
-        for name in ("qa", "review"):
+        for name in ("review", "qa"):
             self.completed(run, name)
             message = json.loads(self.adapter.execute.call_args.args[0].prompt.split("\n\n", 1)[1])
             self.assertEqual(message["original_inputs"]["integrated-revision"], revision)
+
+    def test_review_diff_covers_the_full_committed_range(self):
+        self.new_project()
+        for name in ("deleted.txt", "renamed.txt", "modified.txt"):
+            (self.root / name).write_text(f"Baseline {name}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Baseline sources")
+        baseline = self.git("rev-parse", "HEAD")
+        run = self.create_candidate_run(implementation=True, diff="records/review.diff")
+        self.git("rm", "deleted.txt")
+        self.git("mv", "renamed.txt", "moved.txt")
+        (self.root / "modified.txt").write_text("Committed change\n")
+        self.git("add", "modified.txt")
+        self.git("commit", "-qm", "Update baseline sources")
+        candidate = self.commit_implementation()
+        self.git("config", "diff.renames", "true")
+        self.git("config", "diff.noprefix", "true")
+        self.git("config", "diff.external", "false")
+        self.git("update-index", "--assume-unchanged", "modified.txt")
+        (self.root / "modified.txt").write_text("Uncommitted change\n")
+        self.completed(run, "integration")
+
+        diff = (self.root / "records/review.diff").read_bytes()
+        self.assertTrue(diff.startswith(f"Baseline: {baseline}\nCandidate: {candidate}\n\n".encode()))
+        for line in (
+            b"diff --git a/deleted.txt b/deleted.txt\ndeleted file mode",
+            b"diff --git a/renamed.txt b/renamed.txt\ndeleted file mode",
+            b"diff --git a/moved.txt b/moved.txt\nnew file mode",
+            b"-Baseline modified.txt\n+Committed change",
+            b"diff --git a/records/frontend-unit-tests b/records/frontend-unit-tests",
+            b"GIT binary patch",
+        ):
+            self.assertIn(line, diff)
+        self.assertNotIn(b"Uncommitted change", diff)
+        self.completed(run, "review")
+        message = json.loads(self.adapter.execute.call_args.args[0].prompt.split("\n\n", 1)[1])
+        self.assertEqual(message["original_inputs"], {
+            "integrated-revision": candidate, "code-review-diff": ["records/review.diff"],
+        })
+
+    def test_review_diff_rejects_a_recorded_baseline_that_is_not_a_commit(self):
+        self.new_project()
+        run = self.create_candidate_run(diff="records/review.diff")
+        evidence = self.store.inspect(run.id).stages["baseline"].evidence
+        evidence["inputs"]["source-baseline"]["revision"] = self.git("rev-parse", "HEAD^{tree}")
+        with closing(sqlite3.connect(self.store.database_path)) as db, db:
+            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'baseline'",
+                       (json.dumps(evidence), run.id))
+        result = self.runner.advance(run.id)
+        self.assertIs(result.status, AdvanceStatus.BLOCKED)
+        self.assertIn("Git revision check failed", result.diagnostics)
+        self.assertFalse((self.root / "records/review.diff").exists())
+
+    def test_review_diff_requires_a_new_ignored_destination(self):
+        for relative, existing in (("review.diff", False), ("records/review.diff", True)):
+            with self.subTest(relative=relative):
+                self.new_project()
+                run = self.create_candidate_run(diff=relative)
+                path = self.root / relative
+                if existing:
+                    path.write_text("Previous review diff")
+                self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
+                if existing:
+                    self.assertEqual(path.read_text(), "Previous review diff")
+                else:
+                    self.assertFalse(path.exists())
+
+    def test_changed_diff_invalidates_integration_even_after_restoring_bytes(self):
+        self.new_project()
+        run = self.create_candidate_run(diff="records/review.diff")
+        self.completed(run, "integration")
+        path = self.root / "records/review.diff"
+        original = path.read_bytes()
+        self.assertEqual(
+            original,
+            f"Baseline: {self.baseline}\nCandidate: {self.baseline}\n\nNo committed tree differences.\n".encode(),
+        )
+        self.adapter.execute.reset_mock()
+        path.write_bytes(original + b"Changed diff\n")
+        result = self.runner.advance(run.id)
+        self.assertIs(result.status, AdvanceStatus.BLOCKED)
+        self.assertIn("Gate 'integration' is stale", result.diagnostics)
+        path.write_bytes(original)
+        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        self.adapter.execute.assert_not_called()
+
+    def test_candidate_revision_mismatch_blocks_review_with_an_intact_diff(self):
+        self.new_project()
+        run = self.create_candidate_run(diff="records/review.diff")
+        self.completed(run, "integration")
+        self.adapter.execute.reset_mock()
+        self.git("commit", "--allow-empty", "-qm", "Different commit with the same tree")
+        result = self.runner.advance(run.id)
+        self.assertIs(result.status, AdvanceStatus.BLOCKED)
+        self.assertIn("does not match the checked-out revision", result.diagnostics)
+        self.adapter.execute.assert_not_called()
+        self.git("checkout", "-q", "--detach", self.baseline)
+        self.completed(run, "review")
+
+    def test_integration_recovers_only_the_saved_diff_and_revision_without_replay(self):
+        self.new_project()
+        run = self.create_candidate_run(diff="records/review.diff")
+        with patch.object(RunExecution, "finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.runner.advance(run.id)
+        record = self.store.inspect(run.id).stages["integration"]
+        self.assertIs(record.status, StageStatus.IN_PROGRESS)
+        path = self.root / "records/review.diff"
+        original = path.read_bytes()
+        store = RunStore(self.root)
+
+        def recover():
+            return store.resolve_interrupted(
+                run.id, "integration", attempt_id=record.attempt_id, operator="operator", prior_work_stopped=True,
+                evidence={"artifacts": record.evidence["gate_pass"]["artifacts"]},
+            )
+
+        path.write_bytes(original + b"Changed diff")
+        with self.assertRaisesRegex(RunStateError, "Output evidence differs"):
+            recover()
+        path.write_bytes(original)
+        self.assertIs(recover().stages["integration"].status, StageStatus.SUCCEEDED)
+        self.adapter.execute.assert_called_once()
 
     def create_quality_run(self, *, output="records/quality.json", bindings=None, indirect=False, approval=False):
         stages = [

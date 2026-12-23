@@ -338,6 +338,7 @@ class ApprovalTests(unittest.TestCase):
         artifact_names = {"change-request", "design-system", "test-environment", "source-baseline"}
         artifact_names.update(name for item in stages for name in item.outputs)
         bindings = {name: files(f"records/{name}.json") for name in artifact_names}
+        bindings["code-review-diff"] = files("records/code-review.diff")
         for name in ("source-baseline", "integrated-revision"):
             bindings[name] = {"kind": "revision"}
         source_outputs = ("backend-changes", "frontend-changes", "backend-unit-tests", "frontend-unit-tests")
@@ -371,6 +372,14 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(json.loads((request.cwd / approved).read_text(encoding="utf-8"))["decision"], "approve")
             if "integrated-revision" in message["original_inputs"]:
                 self.assertEqual(message["original_inputs"]["integrated-revision"], integrated)
+            if name == "planning":
+                [original] = message["original_inputs"]["design-system"]
+                self.assertEqual(original, bindings["design-system"]["paths"][0])
+                self.assertEqual((request.cwd / original).read_text(encoding="utf-8"), "Original design-system")
+            if name == "code-review":
+                [original] = message["original_inputs"]["code-review-diff"]
+                self.assertEqual(original, bindings["code-review-diff"]["paths"][0])
+                self.assertIn(f"Candidate: {integrated}\n", (request.cwd / original).read_text(encoding="utf-8"))
             if "review_response" in message:
                 artifact = reports[name]
                 findings = f"{name}-findings"

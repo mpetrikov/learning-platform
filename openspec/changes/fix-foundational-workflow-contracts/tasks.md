@@ -10,9 +10,9 @@ Apply this plan after the maintainer approves the design. Use the two delta spec
 
 ## 2. Original artifact handoffs (M1 and M2)
 
-- [ ] 2.1 Extend the built-in integration check and new workflow mapping with one deterministic baseline-to-candidate diff file. Preserve revision-only integration for saved plans with that contract. Pass the diff and verified revision to code review.
-- [ ] 2.2 Add regression coverage for a multi-commit diff with a deletion, identical trees, and a stale diff or checkout. Verify a modified diff cannot authorize dependent work.
-- [ ] 2.3 Pass the original design system to the planner when UX/UI design applies. Test that UI planning requires the binding and other scopes do not.
+- [x] 2.1 Extend the built-in integration check and new workflow mapping with one deterministic baseline-to-candidate diff file. Preserve revision-only integration for saved plans with that contract. Pass the diff and verified revision to code review.
+- [x] 2.2 Add regression coverage for a multi-commit diff with a deletion, identical trees, and a stale diff or checkout. Verify a modified diff cannot authorize dependent work.
+- [x] 2.3 Pass the original design system to the planner when UX/UI design applies. Test that UI planning requires the binding and other scopes do not.
 
 ## 3. Documentation and lifecycle contracts (M3, L1, L2)
 

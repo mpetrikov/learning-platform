@@ -182,6 +182,17 @@ class WorkflowPlanningTests(unittest.TestCase):
                     )
                     for plan in plans:
                         positions = group_positions(plan)
+                        active = {stage.id: stage for group in plan.groups for stage in group}
+                        planner = active["planning"]
+                        inputs = set(planner.required_artifacts)
+                        for dependency, artifacts in planner.conditional_dependencies.items():
+                            if dependency in active:
+                                inputs.update(artifacts)
+                        self.assertIn("architecture-decision", inputs)
+                        for artifact in ("design-system", "ui-specification", "user-flows", "mockups", "ux-decision"):
+                            self.assertEqual(artifact in inputs, "ui-design" in scope, artifact)
+                        self.assertIn("code-review-diff", active["integration"].outputs)
+                        self.assertIn("code-review-diff", active["code-review"].required_artifacts)
                         for group in plan.groups:
                             self.assertLessEqual(sum(stage.modifies_source for stage in group), 1)
                             for stage in group:

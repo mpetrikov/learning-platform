@@ -176,7 +176,7 @@ class GitRevisions:
         env["GIT_OPTIONAL_LOCKS"] = "0"
         try:
             result = subprocess.run(
-                ["git", "-c", "core.fsmonitor=false", *arguments], cwd=self.root, env=env,
+                ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *arguments], cwd=self.root, env=env,
                 check=True, capture_output=True, timeout=10,
             )
         except subprocess.CalledProcessError as exc:
@@ -217,6 +217,18 @@ class GitRevisions:
             raise ArtifactError("The integrated revision must descend from the source baseline") from exc
         paths = self._git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", baseline, candidate, "--")
         return set(paths.rstrip("\0").split("\0")) if paths else set()
+
+    def tree_diff(self, baseline: str, candidate: str) -> bytes:
+        """Compare verified commits using candidate attributes and fixed patch options."""
+        return self._git_bytes(
+            f"--attr-source={candidate}", "-c", "core.quotePath=true",
+            "-c", "diff.suppressBlankEmpty=false", "diff-tree", "-r", "--no-commit-id",
+            "--patch", "--full-index", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--no-renames", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
+            "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative",
+            "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+            "--ignore-submodules=none", "--submodule=short", "-O/dev/null", baseline, candidate, "--",
+        )
 
     def verify_tree_files(self, revision: str, artifact: str, files: Mapping[str, str]) -> None:
         for path, digest in files.items():

@@ -66,7 +66,7 @@
       "applies_when_any": [],
       "dependencies": ["requirements", "requirements-approval", "architecture", "architecture-approval"],
       "conditional_dependencies": {
-        "ux-ui-design": ["ui-specification", "user-flows", "mockups"],
+        "ux-ui-design": ["ui-specification", "user-flows", "mockups", "design-system"],
         "ux-ui-approval": ["ux-decision"]
       },
       "required_artifacts": [
@@ -116,7 +116,7 @@
         "frontend-implementation": ["frontend-changes", "frontend-unit-tests", "frontend-check-results"]
       },
       "required_artifacts": ["implementation-tasks", "source-baseline"],
-      "outputs": ["integrated-revision"],
+      "outputs": ["integrated-revision", "code-review-diff"],
       "modifies_source": false
     },
     {
@@ -144,7 +144,10 @@
         "backend-implementation": ["backend-check-results"],
         "frontend-implementation": ["frontend-check-results"]
       },
-      "required_artifacts": ["integrated-revision", "specifications", "acceptance-criteria", "technical-design", "api-contracts"],
+      "required_artifacts": [
+        "integrated-revision", "code-review-diff", "specifications", "acceptance-criteria",
+        "technical-design", "api-contracts"
+      ],
       "outputs": ["code-review-findings", "code-review-result"],
       "modifies_source": false
     },
