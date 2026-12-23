@@ -237,3 +237,48 @@ Requests for machine-readable evidence SHALL give the agent the required format,
 
 - **WHEN** the runner dispatches QA or an applicable review
 - **THEN** the request states how to write the required JSON report with its artifact, stage, and attempt IDs, the exact revision, and a boolean result.
+
+### Requirement: Consistent execution outcomes
+
+The runner SHALL validate adapter results and the compatibility of execution evidence with stage status before writing or relying on a saved outcome. If the adapter reports success but completion evidence fails verification, the runner SHALL record the distinct completion failure. A malformed adapter result SHALL leave the attempt unresolved.
+
+#### Scenario: Reopen contradictory outcome evidence
+
+- **WHEN** a saved successful stage claims a failed or timed-out adapter result
+- **THEN** the run store rejects the contradictory state before any dispatch.
+
+### Requirement: Transitive integrated checkout verification
+
+Each operation that relies directly or indirectly on the integrated revision SHALL verify the clean candidate checkout. Checkout drift SHALL block the operation until restored. Observed changes to durable evidence SHALL still invalidate the relevant gate or approval.
+
+#### Scenario: Restore the candidate checkout
+
+- **WHEN** an indirect dependent was blocked by checkout drift alone and the clean integrated commit is restored
+- **THEN** the existing evidence can authorize a subsequent explicit operation.
+
+### Requirement: Typed check results
+
+A deterministic handler SHALL return a typed result with a boolean decision, text diagnostics, and correctly typed evidence claims for declared outputs. Malformed results SHALL NOT be recorded as trusted passes.
+
+#### Scenario: Return a truthy value instead of a boolean
+
+- **WHEN** a check handler supplies a string as its decision
+- **THEN** the runner records no passing result and blocks dependent work.
+
+### Requirement: Persisted agent production evidence
+
+Before relying on a successful agent stage, the runner SHALL verify saved starting and final output evidence against the artifact production rules. A v2 run with insufficient production evidence SHALL remain available for inspection and SHALL NOT authorize further execution or completion.
+
+#### Scenario: Reopen a legacy output without starting evidence
+
+- **WHEN** a successful agent stage has final file digests but lacks the starting snapshot needed to prove production
+- **THEN** inspection shows the saved result and advancement is blocked without replay.
+
+### Requirement: Strict approval inputs
+
+The runner SHALL require an actual boolean approval decision and valid nonblank string identities before revalidating evidence or recording a decision.
+
+#### Scenario: Supply a truthy non-boolean approval
+
+- **WHEN** a caller supplies a string for the approval decision
+- **THEN** the runner rejects it without changing state or publishing receipts.

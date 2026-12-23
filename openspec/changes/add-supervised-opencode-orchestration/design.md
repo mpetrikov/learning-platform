@@ -44,6 +44,14 @@ See the [Astra report](review-astra.md) for the original findings and [tasks.md]
 - **M5.** Validate OpenCode's timeout at the adapter boundary before persisting an agent attempt. Share the supported range with the adapter's own request validation. Invalid input leaves the stage pending, so an operator can correct it and explicitly advance. Keep the execution contract independent of OpenCode's limit. The existing planner and direct adapter entry points remain available.
 - **L2.** Define one shared JSON report contract for QA and applicable reviews. Give the agent the report path, artifact ID, stage ID, attempt ID, exact integrated revision, and the rule that `passed` is a JSON boolean. Use the same contract during output and quality validation. Require matching identity and a passing result at the quality gate. Keep this contract independent of adapter and agent provider.
 
+### Stage 8 — Execution Invariant Hardening
+
+- **F1.** Validate backend-neutral results before using them and enforce compatible stage and adapter outcomes on write and reopen. Keep a successful adapter result when artifact validation prevents stage completion, and record that failure explicitly. An invalid live adapter result leaves the attempt interrupted for supervised resolution.
+- **F2.** Check the clean integrated checkout for transitive dependents, recovery, approval, and run completion. Check the commit before reading working copies that could belong to another revision. Checkout drift blocks the current operation and is recoverable by restoring the candidate. Changed artifact evidence at the candidate records invalidation under the project lock.
+- **F3.** Require a typed check result, a boolean decision, textual diagnostics, and typed claims for declared outputs. Verify supplied claims against captured evidence before recording a trusted pass.
+- **F4.** Use the same production invariant at completion, recovery, and when relying on saved agent outputs. The starting snapshot and final evidence must account for every declared file output, showing changed digests for generated files and unchanged digests for explicitly reused originals. Older v2 records remain inspectable when proof is insufficient and cannot authorize further work.
+- **F5.** Validate the boolean decision and nonblank string identities before checking mutable evidence or publishing receipts.
+
 ## Risks / Trade-offs
 
 - A local lock controls harness calls. It cannot stop processes that survived an interruption. Operator checks are required before accepting recovered evidence.

@@ -76,6 +76,56 @@ class GateProvenanceTests(unittest.TestCase):
             self.completed(run, "frontend-implementation")
         return run
 
+    def test_indirect_dependent_recovery_and_completion_require_the_integrated_checkout(self):
+        self.new_project()
+        notes = self.root / "source-notes"
+        notes.write_text("Candidate notes")
+        self.git("add", "source-notes")
+        self.git("commit", "-qm", "Record candidate notes")
+        self.baseline = self.git("rev-parse", "HEAD")
+        run = self.store.create(plan(
+            stage("baseline", inputs=("source-baseline",)),
+            stage("integration", "deterministic_gate", inputs=("source-baseline", "notes"),
+                  outputs=("integrated-revision",), dependencies=("baseline",)),
+            stage("review", inputs=("integrated-revision",), dependencies=("integration",)),
+            stage("indirect", dependencies=("review",)),
+        ), artifact_mapping={"source-baseline": REVISION, "integrated-revision": REVISION,
+                             "notes": files("source-notes")})
+        for name in ("baseline", "integration", "review"):
+            self.completed(run, name)
+        ready = self.store.inspect(run.id)
+        self.adapter.execute.reset_mock()
+        notes.write_text("Notes at another commit")
+        self.git("commit", "-qam", "Different clean revision")
+        drifted = self.git("rev-parse", "HEAD")
+        blocked = self.runner.advance(run.id)
+        self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
+        self.assertIn("does not match the checked-out revision", blocked.diagnostics)
+        self.assertEqual(self.store.inspect(run.id), ready)
+
+        self.git("checkout", "-q", "--detach", self.baseline)
+        with self.store.execution(run.id) as execution:
+            attempt = execution.start("indirect")
+        dirty = self.root / "untracked"
+        dirty.touch()
+
+        def recover():
+            return self.store.resolve_interrupted(run.id, "indirect", attempt_id=attempt, operator="operator",
+                                                  prior_work_stopped=True, evidence={"artifacts": {}})
+
+        with self.assertRaisesRegex(RunStateError, "requires a clean Git checkout"):
+            recover()
+        self.assertIs(self.store.inspect(run.id).stages["indirect"].status, StageStatus.IN_PROGRESS)
+        dirty.unlink()
+        self.assertIs(recover().stages["indirect"].status, StageStatus.SUCCEEDED)
+        completed = self.store.inspect(run.id)
+        self.git("checkout", "-q", "--detach", drifted)
+        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        self.assertEqual(self.store.inspect(run.id), completed)
+        self.git("checkout", "-q", "--detach", self.baseline)
+        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
+        self.adapter.execute.assert_not_called()
+
     def write_outputs(self, request):
         message = json.loads(request.prompt.split("\n\n", 1)[1])
         for name, paths in message["expected_file_outputs"].items():
@@ -234,7 +284,8 @@ class GateProvenanceTests(unittest.TestCase):
                         result = self.runner.advance(run.id)
                         self.assertIs(result.status, AdvanceStatus.BLOCKED)
                         self.assertIn(error, result.diagnostics)
-                        self.assertIn("approval_invalidation", self.store.inspect(run.id).stages[gate].evidence)
+                        evidence = self.store.inspect(run.id).stages[gate].evidence
+                        self.assertEqual("approval_invalidation" in evidence, drift in ("report", "quality"))
                     else:
                         with self.assertRaisesRegex(ArtifactError, error):
                             decide_approval(self.store, run.id, gate, approved=True, review_id=review.review_id)
@@ -249,9 +300,8 @@ class GateProvenanceTests(unittest.TestCase):
                         path.write_bytes(original)
                         self.assertIn("Gate 'quality-gate' is stale", self.runner.advance(run.id).diagnostics)
                         continue
-                    if approved:
-                        self.assertIn("Approval 'release-approval' is stale", self.runner.advance(run.id).diagnostics)
-                    decide_approval(self.store, run.id, gate, approved=True, review_id=review.review_id)
+                    if not approved:
+                        decide_approval(self.store, run.id, gate, approved=True, review_id=review.review_id)
                     self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
 
     def test_report_aliases_are_rejected_before_dispatch(self):
@@ -370,6 +420,71 @@ class GateProvenanceTests(unittest.TestCase):
         self.assertIn("no recorded starting output evidence", result.diagnostics)
         self.assertEqual(self.store.inspect(run.id).stages["integration"].evidence["gate_pass"], legacy["gate_pass"])
         self.adapter.execute.assert_called_once()
+
+    def test_legacy_agent_output_provenance_is_required_for_approval_and_progression(self):
+        for change in ("missing", "missing-artifact", "unchanged", "wrong-path", "valid-reuse", "changed-original"):
+            with self.subTest(change=change):
+                self.new_project()
+                output = self.root / "records" / "draft"
+                output.write_text("Original")
+                reuse = change in ("valid-reuse", "changed-original")
+                mapping = {"draft": {**files("records/draft"), "reuse_original": reuse}}
+                run = self.store.create(plan(
+                    stage("author", outputs=("draft",)),
+                    stage("approve", "approval", inputs=("draft",), dependencies=("author",)),
+                    stage("next", dependencies=("approve",)),
+                ), artifact_mapping=mapping)
+                if not reuse:
+                    self.adapter.execute.side_effect = self.write_outputs
+                self.completed(run, "author")
+                self.adapter.execute.reset_mock()
+                evidence = self.store.inspect(run.id).stages["author"].evidence
+                if change == "missing":
+                    del evidence["starting_outputs"]
+                elif change == "missing-artifact":
+                    evidence["starting_outputs"] = {}
+                elif change == "unchanged":
+                    evidence["starting_outputs"]["draft"] = evidence["artifacts"]["draft"]["files"]
+                elif change == "wrong-path":
+                    evidence["starting_outputs"]["draft"] = {"records/other": None}
+                elif change == "changed-original":
+                    evidence["starting_outputs"]["draft"]["records/draft"] = "0" * 64
+                with closing(sqlite3.connect(self.store.database_path)) as db, db:
+                    db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'author'",
+                               (json.dumps(evidence), run.id))
+                store = RunStore(self.root)
+                self.assertEqual(store.inspect(run.id).stages["author"].evidence, evidence)
+                runner = SequentialOrchestrator(store, self.adapter)
+                result = runner.advance(run.id)
+                self.adapter.execute.assert_not_called()
+                if change == "valid-reuse":
+                    self.assertIs(result.status, AdvanceStatus.WAITING_APPROVAL)
+                    decide_approval(store, run.id, "approve", approved=True, review_id=result.approval.review_id)
+                    self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+                    self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
+                else:
+                    self.assertIs(result.status, AdvanceStatus.BLOCKED)
+                    self.assertIn("production evidence", result.diagnostics)
+                    with self.assertRaisesRegex(ArtifactError, "production evidence"):
+                        inspect_approval(store, run.id, "approve")
+                    self.assertIs(store.inspect(run.id).stages["next"].status, StageStatus.PENDING)
+
+    def test_legacy_agent_without_starting_evidence_blocks_completion(self):
+        self.new_project()
+        run = self.store.create(plan(stage("author", outputs=("draft",))),
+                                artifact_mapping={"draft": files("records/draft")})
+        self.adapter.execute.side_effect = self.write_outputs
+        self.completed(run, "author")
+        self.adapter.execute.reset_mock()
+        evidence = self.store.inspect(run.id).stages["author"].evidence
+        del evidence["starting_outputs"]
+        with closing(sqlite3.connect(self.store.database_path)) as db, db:
+            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ?", (json.dumps(evidence), run.id))
+        self.assertIs(self.store.inspect(run.id).stages["author"].status, StageStatus.SUCCEEDED)
+        result = self.runner.advance(run.id)
+        self.assertIs(result.status, AdvanceStatus.BLOCKED)
+        self.assertIn("starting output evidence", result.diagnostics)
+        self.adapter.execute.assert_not_called()
 
     def test_untouched_preexisting_report_fails_completion_and_recovery(self):
         for interrupted in (False, True):

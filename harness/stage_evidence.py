@@ -15,24 +15,30 @@ from .run_state import PlannedStage, RunSnapshot, StageStatus
 REPORTS = frozenset({"test-results", "code-review-result", "design-review-result", "security-review-result"})
 
 
+class CheckoutDriftError(ArtifactError):
+    """The current checkout cannot represent the recorded revision."""
+
+
 def artifact_binding(run: RunSnapshot, artifact: str) -> ArtifactBinding:
     return ArtifactBinding.parse(artifact, run.artifact_mapping.get(artifact))
 
 
-def _producer(run: RunSnapshot, artifact: str) -> str | None:
-    return next((stage.id for stage in run.plan if artifact in stage.outputs), None)
+def _producer(run: RunSnapshot, artifact: str) -> PlannedStage | None:
+    return next((stage for stage in run.plan if artifact in stage.outputs), None)
 
 
 def _input_evidence(run: RunSnapshot, artifact: str) -> dict | None:
     producer = _producer(run, artifact)
     if producer is not None:
-        record = run.stages[producer]
+        record = run.stages[producer.id]
         artifacts = record.evidence.get("artifacts")
         if record.status is StageStatus.SUCCEEDED and isinstance(artifacts, dict):
             item = artifacts.get(artifact)
             if isinstance(item, dict):
+                if producer.kind == "agent":
+                    verify_saved_production(run, producer)
                 return item
-        raise ArtifactError(f"Artifact {artifact!r} lacks output evidence from stage {producer!r}")
+        raise ArtifactError(f"Artifact {artifact!r} lacks output evidence from stage {producer.id!r}")
     for stage in run.plan:
         if stage.kind == "approval":
             continue
@@ -66,17 +72,26 @@ def resolve_inputs(
             raise ArtifactError(f"Artifact {name!r} differs from its saved evidence")
         inputs[name] = current
     if check_checkout:
-        _verify_review_revision(run, inputs, git)
+        verify_input_checkout(run, inputs, git)
     integrated = inputs.get("integrated-revision")
     for name in sorted(REPORTS.intersection(inputs)):
         saved_report_passed(run, name, inputs[name], integrated.revision if integrated else None)
     return inputs
 
 
-def _verify_review_revision(run: RunSnapshot, inputs: Mapping[str, ArtifactEvidence], git: GitRevisions) -> None:
+def verify_input_checkout(run: RunSnapshot, inputs: Mapping[str, ArtifactEvidence], git: GitRevisions) -> None:
     for name, item in inputs.items():
-        if item.kind == "revision" and _producer(run, name) is not None and git.head(clean=True) != item.revision:
-            raise ArtifactError(f"Artifact {name!r} does not match the checked-out revision")
+        if item.revision is not None and _producer(run, name) is not None:
+            verify_checkout(git, name, item.revision)
+
+
+def verify_checkout(git: GitRevisions, name: str, revision: str, *, clean: bool = True) -> None:
+    try:
+        head = git.head(clean=clean)
+    except ArtifactError as exc:
+        raise CheckoutDriftError(str(exc)) from exc
+    if head != revision:
+        raise CheckoutDriftError(f"Artifact {name!r} does not match the checked-out revision")
 
 
 def capture_outputs(
@@ -146,11 +161,11 @@ def saved_report_passed(run: RunSnapshot, artifact: str, evidence: ArtifactEvide
     producer = _producer(run, artifact)
     if producer is None:
         raise ArtifactError(f"Report {artifact!r} has no producer in the saved plan")
-    record = run.stages[producer]
+    record = run.stages[producer.id]
     produced_revision = record.evidence["inputs"].get("integrated-revision", {}).get("revision")
     if revision is not None and produced_revision != revision:
         raise ArtifactError(f"Report {artifact!r} was not produced against the integrated revision")
-    return verify_report(run, artifact, evidence.files, producer, record.attempt_id, produced_revision)
+    return verify_report(run, artifact, evidence.files, producer.id, record.attempt_id, produced_revision)
 
 
 def prepare_outputs(
@@ -194,32 +209,54 @@ def completion_evidence(
     if current_inputs != started_inputs:
         raise ArtifactError(f"Inputs for {stage.id!r} changed after the attempt started")
     outputs = capture_outputs(run, stage, revisions, git)
-    if check_checkout and "integrated-revision" in revisions and git.head(clean=True) != revisions["integrated-revision"]:
-        raise ArtifactError("The integrated revision does not match the checked-out revision")
+    if check_checkout and "integrated-revision" in revisions:
+        verify_checkout(git, "integrated-revision", revisions["integrated-revision"])
     return outputs
+
+
+def _verify_output_history(
+    run: RunSnapshot, stage: PlannedStage, started: Mapping[str, object], outputs: Mapping[str, dict],
+) -> None:
+    starting = started.get("starting_outputs")
+    if not isinstance(starting, dict):
+        raise ArtifactError("Attempt has no recorded starting output evidence")
+    file_outputs = {name for name, output in outputs.items() if output["kind"] == "files"}
+    if starting.keys() != file_outputs:
+        raise ArtifactError("Starting output evidence must match the declared file outputs")
+    for name, output in outputs.items():
+        binding = artifact_binding(run, name)
+        if output["kind"] != binding.kind or (stage.kind == "agent" and binding.kind != "files"):
+            raise ArtifactError(f"Artifact {name!r} has incompatible output evidence")
+        files = output["files"]
+        if files is None:
+            continue
+        before = starting[name]
+        paths = {path.relative_to(run.project_root).as_posix() for path in binding.resolve(run.project_root, name)}
+        if files.keys() != before.keys() or files.keys() != paths:
+            raise ArtifactError(f"Artifact {name!r} output paths changed after the attempt started")
+        if binding.reuse_original:
+            if stage.kind != "agent" or stage.modifies_source or name in REPORTS:
+                raise ArtifactError(f"Artifact {name!r} cannot reuse an original for stage {stage.id!r}")
+            if files != before:
+                raise ArtifactError(f"Original artifact {name!r} changed after the attempt started")
+        elif any(digest == before[path] for path, digest in files.items()):
+            raise ArtifactError(f"Artifact {name!r} was not produced by this attempt")
+
+
+def verify_saved_production(run: RunSnapshot, stage: PlannedStage) -> None:
+    if stage.outputs:
+        saved = run.stages[stage.id].evidence
+        _verify_output_history(run, stage, saved, saved["artifacts"])
 
 
 def verify_production(
     run: RunSnapshot, stage: PlannedStage, attempt_id: str, started: Mapping[str, object],
     outputs: Mapping[str, dict],
 ) -> None:
-    starting = started.get("starting_outputs")
-    if not isinstance(starting, dict):
-        raise ArtifactError("Attempt has no recorded starting output evidence")
-    if REPORTS.intersection(stage.outputs):
+    _verify_output_history(run, stage, started, outputs)
+    reports = REPORTS.intersection(outputs)
+    if reports:
         verify_report_bindings(run)
-    for name, output in outputs.items():
-        files = output["files"]
-        if files is None:
-            continue
-        before = starting.get(name, {})
-        if files.keys() != before.keys():
-            raise ArtifactError(f"Artifact {name!r} output paths changed after the attempt started")
-        if artifact_binding(run, name).reuse_original:
-            if files != before:
-                raise ArtifactError(f"Original artifact {name!r} changed after the attempt started")
-        elif any(digest == before[path] for path, digest in files.items()):
-            raise ArtifactError(f"Artifact {name!r} was not produced by this attempt")
-        if name in REPORTS:
-            revision = started["inputs"].get("integrated-revision", {}).get("revision")
-            verify_report(run, name, files, stage.id, attempt_id, revision)
+        revision = started["inputs"].get("integrated-revision", {}).get("revision")
+        for name in sorted(reports):
+            verify_report(run, name, outputs[name]["files"], stage.id, attempt_id, revision)

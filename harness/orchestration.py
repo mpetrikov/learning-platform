@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .approval_evidence import ApprovalReview
 from .artifacts import ArtifactError, ArtifactEvidence
-from .execution import AdapterTimeoutValidation, ExecutionAdapter, ExecutionRequest, ExecutionStatus
+from .execution import AdapterTimeoutValidation, ExecutionAdapter, ExecutionRequest, ExecutionStatus, execution_evidence
 from .run_state import (
     InterruptedAttemptError,
     PlannedStage,
@@ -143,7 +143,14 @@ class SequentialOrchestrator:
         try:
             if handler is not None:
                 result = handler(CheckContext(run, attempt_id, inputs, paths))
-                status = AdvanceStatus.COMPLETED if result.passed else AdvanceStatus.FAILED
+                if (
+                    not isinstance(result, CheckResult) or type(result.passed) is not bool
+                    or not isinstance(result.diagnostics, str)
+                    or not isinstance(result.revisions, Mapping) or not isinstance(result.published, Mapping)
+                    or (result.passed is False and (result.revisions or result.published))
+                ):
+                    raise ArtifactError("Invalid deterministic check result")
+                status = AdvanceStatus.COMPLETED if result.passed is True else AdvanceStatus.FAILED
                 diagnostics = result.diagnostics
                 revisions = result.revisions
                 published = result.published
@@ -153,7 +160,7 @@ class SequentialOrchestrator:
                     stage.role, _prompt(run, stage, attempt_id, inputs, paths), run.project_root, timeout,
                 )
                 result = self.adapter.execute(request)
-                evidence["execution"] = asdict(result)
+                evidence["execution"] = execution_evidence(result)
                 diagnostics = result.diagnostics
                 if result.status is ExecutionStatus.SUCCESS:
                     status = AdvanceStatus.COMPLETED
@@ -182,6 +189,8 @@ class SequentialOrchestrator:
                 status = AdvanceStatus.BLOCKED
                 diagnostics = "\n".join(filter(None, (diagnostics, str(exc))))
                 evidence["diagnostics"] = diagnostics
+                if "execution" in evidence:
+                    evidence["completion_error"] = str(exc)
                 execution.finish(StageStatus.FAILED, evidence)
         except RunStateError as exc:
             return AdvanceResult(

@@ -49,3 +49,15 @@ Stages 4–7 need approval before implementation. The [Astra report](review-astr
 - [x] 7.2 **L2** — Pass the shared JSON evidence contract to QA and review agents. Test the actual generated request for the output path, report and attempt identity, revision, and boolean result. Verify that reports following the supplied contract pass validation.
 
 After stages 4–7, run the complete offline unit suite, strict OpenSpec validation, and Git diff checks. Request an independent follow-up review while the change is active.
+
+## 8. Execution Invariant Hardening
+
+The [independent follow-up review](review-astra-followup.md) records the findings on revision `1291a1e`.
+
+- [x] 8.1 **F1** — Enforce execution outcome consistency at mutation and persisted-state boundaries. Test malformed adapter results, conflicting stage and adapter statuses, and successful execution with rejected completion evidence.
+- [x] 8.2 **F2** — Verify the integrated revision transitively before dependent work, recovery, approvals, and completion. Test dirty and different checkouts, restoration, and permanent artifact invalidation.
+- [x] 8.3 **F3** — Strictly validate deterministic handler results and their declared evidence before recording a trusted pass. Test truthy non-booleans, malformed fields, and unexpected or mismatched output claims.
+- [x] 8.4 **F4** — Validate persisted agent artifact production evidence before authorizing further work. Test missing and contradictory starting snapshots, generated files, and reused originals, including inspection of older v2 records.
+- [x] 8.5 **F5** — Strictly validate approval inputs before inspecting mutable evidence or recording a decision. Test malformed decisions and identities and verify that invalid input leaves state and receipts untouched.
+
+Verification passed for all 123 offline tests, strict OpenSpec validation, and the CRLF-aware Git diff checks.

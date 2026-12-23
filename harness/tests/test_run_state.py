@@ -1,3 +1,4 @@
+import json
 import os
 import select
 import shutil
@@ -11,6 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from harness.artifacts import capture_files
+from harness.execution import ExecutionResult, ExecutionStatus
 from harness.planning import Plan, build_plan
 from harness.run_state import (
     SCHEMA_VERSION,
@@ -227,6 +229,42 @@ class RunStateTests(unittest.TestCase):
                 with self.assertRaisesRegex(RunStateError, "invalid execution order.*later"):
                     with restarted.execution(run.id):
                         self.fail("contradictory state reached execution")
+                self.assertEqual(self.store.database_path.read_bytes(), before)
+
+    def test_conflicting_adapter_outcomes_are_rejected_by_finish_and_reopen(self):
+        first = Stage("first", "agent", "architect", (), (), {}, (), (), False)
+        later = Stage("later", "agent", "architect", (), ("first",), {}, (), (), False)
+        run = self.store.create(Plan(((first,), (later,)), ()), artifact_mapping={})
+        conflicts = (
+            (StageStatus.SUCCEEDED, ExecutionStatus.TIMEOUT),
+            (StageStatus.SUCCEEDED, ExecutionStatus.EXECUTION_FAILURE),
+            (StageStatus.SUCCEEDED, ExecutionStatus.INVALID_RESPONSE),
+            (StageStatus.TIMED_OUT, ExecutionStatus.EXECUTION_FAILURE),
+            (StageStatus.FAILED, ExecutionStatus.SUCCESS),
+        )
+        with self.store.execution(run.id) as execution:
+            execution.start("first")
+            for final_status, adapter_status in conflicts:
+                with self.subTest(boundary="finish", status=final_status, adapter=adapter_status):
+                    with self.assertRaisesRegex(RunStateError, "conflicts with"):
+                        execution.finish(final_status, {"execution": asdict(ExecutionResult(adapter_status, 1))})
+                    self.assertIs(self.store.inspect(run.id).stages["first"].status, StageStatus.IN_PROGRESS)
+
+        for final_status, adapter_status in conflicts:
+            with self.subTest(boundary="reopen", status=final_status, adapter=adapter_status):
+                evidence = {"inputs": {}, "execution": asdict(ExecutionResult(adapter_status, 1))}
+                if final_status is StageStatus.SUCCEEDED:
+                    evidence["artifacts"] = {}
+                with closing(sqlite3.connect(self.store.database_path)) as db, db:
+                    db.execute("UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = 'first'",
+                               (final_status, json.dumps(evidence), run.id))
+                before = self.store.database_path.read_bytes()
+                restarted = RunStore(self.root)
+                with self.assertRaisesRegex(RunStateError, "conflicts with"):
+                    restarted.inspect(run.id)
+                with self.assertRaisesRegex(RunStateError, "conflicts with"):
+                    with restarted.execution(run.id):
+                        self.fail("contradictory adapter outcome reached execution")
                 self.assertEqual(self.store.database_path.read_bytes(), before)
 
     def other_store(self):

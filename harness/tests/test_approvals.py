@@ -88,6 +88,35 @@ class ApprovalTests(unittest.TestCase):
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
         self.adapter.execute.assert_not_called()
 
+    def test_invalid_approval_inputs_leave_decisions_and_receipts_untouched(self):
+        run = self.create()
+        review = inspect_approval(self.store, run.id, "review-gate")
+        runner = SequentialOrchestrator(self.store, self.adapter)
+        for invalid in ("false", "", 1, 0, None, [], {"approved": False}):
+            with self.subTest(approved=invalid):
+                with self.assertRaisesRegex(RunStateError, "must be a boolean"):
+                    decide_approval(self.store, run.id, "review-gate", approved=invalid, review_id=review.review_id)
+                self.assertEqual(self.store.inspect(run.id), run)
+                self.assertFalse((self.root / "records/decision.json").exists())
+        decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
+        saved = self.store.inspect(run.id)
+        receipt = self.root / "records/decision.json"
+        original_receipt = receipt.read_bytes()
+        self.original.write_text("Changed since approval", encoding="utf-8")
+        valid = {"stage_id": "review-gate", "operator": self.operator, "review_id": review.review_id,
+                 "approved": True}
+        for invalid in (
+            {"operator": None}, {"operator": " "}, {"review_id": ["invalid"]}, {"review_id": " "},
+            {"stage_id": 1}, {"approved": "false"},
+        ):
+            with self.subTest(invalid=invalid), self.store.execution(run.id) as execution:
+                with self.assertRaises(RunStateError):
+                    execution.record_approval(**{**valid, **invalid})
+                self.assertEqual(self.store.inspect(run.id), saved)
+                self.assertEqual(receipt.read_bytes(), original_receipt)
+        self.adapter.execute.assert_not_called()
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+
     def test_changed_evidence_requires_new_review_before_recording_or_dispatch(self):
         run = self.create()
         old = inspect_approval(self.store, run.id, "review-gate")

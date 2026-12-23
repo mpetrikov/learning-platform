@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
 from dataclasses import asdict
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
@@ -96,6 +97,45 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(state.evidence["execution"]["status"], backend.value)
                 self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
                 self.adapter.execute.assert_called_once()
+
+    def test_successful_adapter_with_missing_outputs_saves_completion_failure(self):
+        run = self.create(stage("first", outputs=("draft",)), stage("next", dependencies=("first",)),
+                          mapping={"draft": files("draft.md")})
+        runner = SequentialOrchestrator(self.store, self.adapter)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        saved = RunStore(self.root).inspect(run.id).stages["first"]
+        self.assertIs(saved.status, StageStatus.FAILED)
+        self.assertEqual(saved.evidence["execution"]["status"], "success")
+        self.assertIn("draft", saved.evidence["completion_error"])
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        legacy = dict(saved.evidence)
+        del legacy["completion_error"]
+        with closing(sqlite3.connect(self.store.database_path)) as db, db:
+            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'first'",
+                       (json.dumps(legacy), run.id))
+        self.assertEqual(self.store.inspect(run.id).stages["first"].evidence, legacy)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        self.adapter.execute.assert_called_once()
+
+    def test_malformed_backend_result_keeps_attempt_unresolved_without_retry(self):
+        for result in (
+            ExecutionResult("success", 1), ExecutionResult(ExecutionStatus.SUCCESS, True),
+            ExecutionResult(ExecutionStatus.SUCCESS, 1, diagnostics=42),
+            SimpleNamespace(status=ExecutionStatus.SUCCESS, duration_seconds=1),
+        ):
+            with self.subTest(result=result):
+                run = self.create(stage("first"), stage("next", dependencies=("first",)))
+                self.adapter.reset_mock()
+                self.adapter.execute.return_value = result
+                runner = SequentialOrchestrator(self.store, self.adapter)
+                self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+                saved = self.store.inspect(run.id).stages["first"]
+                self.assertIs(saved.status, StageStatus.IN_PROGRESS)
+                self.assertNotIn("execution", saved.evidence)
+                self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+                self.adapter.execute.assert_called_once()
+                self.store.resolve_interrupted(run.id, "first", attempt_id=saved.attempt_id, operator="operator",
+                                               prior_work_stopped=True, stop_run=True)
 
     def test_opencode_timeout_validation_leaves_saved_run_ready_for_explicit_advance(self):
         run = self.create(stage("first"))
@@ -238,6 +278,41 @@ class OrchestrationTests(unittest.TestCase):
                                               prior_work_stopped=True, evidence=valid)
         self.assertIs(recovered.stages["gate"].status, StageStatus.SUCCEEDED)
         self.assertEqual(recovered.stages["gate"].attempt_id, attempt.attempt_id)
+        handler.assert_called_once()
+        self.adapter.execute.assert_not_called()
+
+    def test_malformed_check_results_cannot_record_a_trusted_pass(self):
+        for result in (
+            CheckResult("false"), CheckResult(1), CheckResult(True, diagnostics=None),
+            CheckResult(True, revisions=[]), CheckResult(True, revisions={"unexpected": "a" * 40}),
+            CheckResult(True, published={"unexpected": None}),
+            CheckResult(False, revisions={"unexpected": "a" * 40}),
+            SimpleNamespace(passed=True, diagnostics="", revisions={}, published={}),
+        ):
+            with self.subTest(result=result):
+                run = self.create(stage("gate", "deterministic_gate"), stage("next", dependencies=("gate",)))
+                handler = Mock(return_value=result)
+                runner = SequentialOrchestrator(self.store, self.adapter, checks={"gate": handler})
+                self.assertIn(runner.advance(run.id).status, (AdvanceStatus.BLOCKED, AdvanceStatus.FAILED))
+                saved = self.store.inspect(run.id).stages["gate"]
+                self.assertIs(saved.status, StageStatus.FAILED)
+                self.assertNotIn("gate_pass", saved.evidence)
+                self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+                handler.assert_called_once()
+        self.adapter.execute.assert_not_called()
+
+    def test_interrupted_malformed_check_result_cannot_be_recovered_as_a_pass(self):
+        run = self.create(stage("gate", "deterministic_gate"), stage("next", dependencies=("gate",)))
+        handler = Mock(return_value=CheckResult("false"))
+        runner = SequentialOrchestrator(self.store, self.adapter, checks={"gate": handler})
+        with patch.object(RunExecution, "finish", side_effect=RunStateError("outcome commit interrupted")):
+            self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+        saved = self.store.inspect(run.id).stages["gate"]
+        self.assertNotIn("gate_pass", saved.evidence)
+        with self.assertRaisesRegex(RunStateError, "No trusted passing result"):
+            self.store.resolve_interrupted(run.id, "gate", attempt_id=saved.attempt_id, operator="operator",
+                                           prior_work_stopped=True, evidence={"artifacts": {}})
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
         handler.assert_called_once()
         self.adapter.execute.assert_not_called()
 

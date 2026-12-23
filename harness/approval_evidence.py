@@ -31,7 +31,7 @@ def build_review(run: RunSnapshot, stage: PlannedStage) -> ApprovalReview:
         required = {"verified-release-candidate", "release-notes", "integrated-revision", "quality-gate-evidence"}
         if not required.issubset(stage.required_artifacts):
             raise ArtifactError("Saved release approval lacks revision or quality evidence. Create a new run")
-    inputs = resolve_inputs(run, stage, GitRevisions(run.project_root))
+    inputs = resolve_inputs(run, stage, GitRevisions(run.project_root), check_checkout=False)
     if stage.id == "release-approval":
         quality = run.stages.get("quality-gate")
         if (
