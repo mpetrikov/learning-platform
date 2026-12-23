@@ -19,18 +19,21 @@
 
 #### Minimal supervised OpenCode orchestration
 
+Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/review-astra-stage9.md) passed on revision `d301609` with all findings resolved. See the [workflow orchestration specification](../openspec/specs/workflow-orchestration/spec.md).
+
 - [x] Persistent execution state.
 - [x] Sequential SDLC orchestrator. Each explicit advance runs at most one stage and verifies original artifact evidence before continuing.
 - [x] Runtime approval gates. Operators review original evidence and record a decision before dependent stages can run.
-- [x] [Recovery and state consistency](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#4-recovery--state-consistency). SQLite format 2 validates stage history and verifies interrupted attempts before recording completion.
-- [x] [Artifact provenance and deterministic gates](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#5-artifact-provenance--deterministic-gates). Integration verifies committed implementation evidence. Independent reports carry attempt identity, and stale gate evidence blocks dependent work.
-- [x] [Approval lifecycle and release integrity](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#6-approval-lifecycle--release-integrity). Release approval covers the integrated commit and quality evidence. SQLite preserves decisions and invalidations and supports explicit receipt reconciliation.
-- [x] [Operator and agent contracts](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#7-operator--agent-contracts). OpenCode validates timeouts before recording an attempt. QA and review requests include the JSON report contract for the current attempt and revision.
-- [x] [Execution invariant hardening](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#8-execution-invariant-hardening). The runner validates saved outcomes and agent production evidence, checks the integrated revision for indirect dependents, and requires typed check and approval decisions. All 123 offline tests and strict OpenSpec validation passed.
-- [x] [Gate evidence compatibility](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#9-gate-evidence-compatibility). Versioned deterministic gate passes support supervised recovery. Older passes remain inspectable and cannot authorize work. All 127 offline tests and strict OpenSpec validation passed.
+- [x] [Recovery and state consistency](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#4-recovery--state-consistency). SQLite format 2 validates stage history and verifies interrupted attempts before recording completion.
+- [x] [Artifact provenance and deterministic gates](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#5-artifact-provenance--deterministic-gates). Integration verifies committed implementation evidence. Independent reports carry attempt identity, and stale gate evidence blocks dependent work.
+- [x] [Approval lifecycle and release integrity](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#6-approval-lifecycle--release-integrity). Release approval covers the integrated commit and quality evidence. SQLite preserves decisions and invalidations and supports explicit receipt reconciliation.
+- [x] [Operator and agent contracts](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#7-operator--agent-contracts). OpenCode validates timeouts before recording an attempt. QA and review requests include the JSON report contract for the current attempt and revision.
+- [x] [Execution invariant hardening](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#8-execution-invariant-hardening). The runner validates saved outcomes and agent production evidence, checks the integrated revision for indirect dependents, and requires typed check and approval decisions. All 123 offline tests and strict OpenSpec validation passed.
+- [x] [Gate evidence compatibility](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#9-gate-evidence-compatibility). Versioned deterministic gate passes support supervised recovery. Older passes remain inspectable and cannot authorize work. All 127 offline tests and strict OpenSpec validation passed.
 
 #### Follow-up work
 
+- [ ] Run an end-to-end supervised OpenCode workflow with a real LLM provider.
 - [ ] Retries and feedback loops.
 
 #### Deferred work
