@@ -46,7 +46,7 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
   - [x] E2E preflight and implementation readiness.
   - [x] Isolated test repository and environment preparation.
   - [ ] Live supervised SDLC execution.
-  - [ ] Cross-process resume verification.
+  - [x] Cross-process resume verification of persisted state and Backend readiness.
   - [ ] Final product and execution integrity verification.
   - [ ] E2E report and identified limitations.
 
@@ -62,8 +62,19 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
   12 pending stages and five skipped stages. Requirements attempt
   `7762cb5a212e4c57a137615206692678` succeeded on
   `openai/gpt-6.2-sol` with variant `medium`. The three published
-  Requirements artifacts matched their saved paths and hashes. Requirements
-  Approval is ready for human review. Eleven stages are pending.
+  Requirements artifacts matched their saved paths and hashes.
+
+  The independent resume check restored the replacement run through the Harness
+  CLI and verified persisted state, artifact provenance, approval receipts, and
+  Backend readiness. Progress is 5/12 active SDLC stages, 3/7 agent stages, and
+  2/3 human approvals. Backend Implementation is ready with zero attempts.
+  The next authorized Backend advance will verify continuation of execution.
+
+  F-E2E-01 (Medium) tracks human approval feedback propagation. F-E2E-02
+  (Low) tracks the planner assigning diff publication to Code Review when
+  the execution contract assigns it to Integration. Both findings are
+  deferred and non-blocking for this run. Canonical OpenSpec lifecycle
+  integration remains unverified.
 - [ ] Retries and feedback loops.
 
 #### Deferred work
