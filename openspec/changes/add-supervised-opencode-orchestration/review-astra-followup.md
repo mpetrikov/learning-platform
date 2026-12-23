@@ -1,7 +1,7 @@
 # Independent follow-up review — BLOCKED
 
-**Change** `add-supervised-opencode-orchestration`  
-**Baseline** `8c8a1b7` · **Reviewed revision** `1291a1e`  
+**Change** `add-supervised-opencode-orchestration`\
+**Baseline** `8c8a1b7` · **Reviewed revision** `1291a1e`\
 **Scope** Stages 4–7, including implementation, architecture, regression tests, and updated OpenSpec artifacts.
 
 The remediation substantially improves the original implementation. All 114 tests pass, and strict OpenSpec validation succeeds. However, additional offline checks exposed execution and evidence-validation gaps that prevent approval.

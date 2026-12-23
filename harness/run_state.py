@@ -28,6 +28,7 @@ if os.name == "posix":
 
 
 SCHEMA_VERSION = 2
+_GATE_PASS_VERSION = 1
 _APPROVAL_FIELDS = {"approval", "pending_approval", "approval_history", "approval_invalidation"}
 _SCHEMA = {
     "project": """CREATE TABLE project (
@@ -246,13 +247,27 @@ def _validate_approval_record(run_id: str, stage: PlannedStage, record: StageRec
             raise ValueError("pending approval receipt differs from its decision")
 
 
-def _gate_pass(value: object, stage: PlannedStage, attempt_id: str) -> dict[str, object]:
+def _gate_pass(
+    value: object, stage: PlannedStage, attempt_id: str | None, *, allow_legacy: bool = False,
+) -> dict[str, object]:
+    """Read a gate pass, accepting unversioned evidence only for inspection."""
     if value is None:
         raise ValueError("No trusted passing result was recorded for this attempt")
     result = _object(value)
-    if result.keys() != {"attempt_id", "artifacts"} or result["attempt_id"] != attempt_id:
+    fields = {"attempt_id", "artifacts"}
+    legacy = result.keys() == fields
+    if not legacy and (
+        result.keys() != fields | {"version"}
+        or type(result["version"]) is not int
+        or result["version"] != _GATE_PASS_VERSION
+    ):
+        raise ValueError("Unsupported gate pass evidence format")
+    if not attempt_id or result["attempt_id"] != attempt_id:
         raise ValueError("Gate pass does not match the recorded attempt")
-    return _validate_artifact_records(result.get("artifacts"), stage.outputs)
+    artifacts = _validate_artifact_records(result["artifacts"], stage.outputs)
+    if legacy and not allow_legacy:
+        raise ArtifactError(f"Gate {stage.id!r} has an unverifiable legacy pass")
+    return artifacts
 
 
 def _validate_outcome(
@@ -379,9 +394,10 @@ def _verify_gates(db: sqlite3.Connection | None, run: RunSnapshot, stage: Planne
         record = run.stages[gate.id]
         if gate.kind != "deterministic_gate" or record.status is not StageStatus.SUCCEEDED:
             continue
+        artifacts = _gate_pass(record.evidence["gate_pass"], gate, record.attempt_id)
         if "gate_invalidation" in record.evidence:
             continue
-        revision = _output_revisions(record.evidence["artifacts"]).get("integrated-revision")
+        revision = _output_revisions(artifacts).get("integrated-revision")
         if revision is None:
             continue
         try:
@@ -674,11 +690,11 @@ class RunStore:
                     StageStatus.IN_PROGRESS, StageStatus.SUCCEEDED, StageStatus.STOPPED,
                 ):
                     raise ValueError("unexpected gate pass")
-                _gate_pass(evidence["gate_pass"], stage, attempt_id)
+                _gate_pass(evidence["gate_pass"], stage, attempt_id, allow_legacy=True)
             if status is StageStatus.SUCCEEDED:
                 outputs = _validate_artifact_records(evidence["artifacts"], stage.outputs)
                 if stage.kind == "deterministic_gate" and _gate_pass(
-                    evidence["gate_pass"], stage, attempt_id,
+                    evidence["gate_pass"], stage, attempt_id, allow_legacy=True,
                 ) != outputs:
                     raise ValueError("saved gate pass differs from output evidence")
             if resolution is not None:
@@ -987,7 +1003,8 @@ class RunExecution:
         for name, item in claimed.items():
             if artifacts.get(name) != item:
                 raise ArtifactError(f"Published output {name!r} differs from the trusted result")
-        gate_pass = {"attempt_id": self._attempt_id, "artifacts": artifacts}
+        gate_pass = {"version": _GATE_PASS_VERSION, "attempt_id": self._attempt_id, "artifacts": artifacts}
+        _gate_pass(gate_pass, stage, self._attempt_id)
         evidence = {**self._evidence, "gate_pass": gate_pass}
         self._write_outcome(StageStatus.IN_PROGRESS, evidence)
         self._evidence = evidence

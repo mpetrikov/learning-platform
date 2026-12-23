@@ -282,3 +282,17 @@ The runner SHALL require an actual boolean approval decision and valid nonblank 
 
 - **WHEN** a caller supplies a string for the approval decision
 - **THEN** the runner rejects it without changing state or publishing receipts.
+
+### Requirement: Versioned deterministic gate passes
+
+The runner SHALL record a gate evidence format version when it persists a strictly validated deterministic pass. It SHALL use the same format validator when reading, recording, and relying on a saved pass. Legacy unversioned passes SHALL remain inspectable without automatic upgrade and SHALL NOT authorize recovery, dependent execution, approval eligibility, or run completion.
+
+#### Scenario: Reopen a completed legacy pass
+
+- **WHEN** a saved successful deterministic gate contains an unversioned pass
+- **THEN** inspection preserves the saved evidence and operations that depend on the pass are blocked.
+
+#### Scenario: Recover after the current pass was saved
+
+- **WHEN** an attempt was interrupted after its current-format pass was saved
+- **THEN** supervised recovery can accept it after verifying the attempt and its artifact evidence without replaying the handler.

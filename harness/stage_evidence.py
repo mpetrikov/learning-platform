@@ -9,7 +9,7 @@ from pathlib import Path
 from .artifacts import (
     ArtifactBinding, ArtifactError, ArtifactEvidence, GitRevisions, capture_files, require_distinct_files,
 )
-from .run_state import PlannedStage, RunSnapshot, StageStatus
+from .run_state import PlannedStage, RunSnapshot, StageStatus, _gate_pass
 
 
 REPORTS = frozenset({"test-results", "code-review-result", "design-review-result", "security-review-result"})
@@ -37,6 +37,8 @@ def _input_evidence(run: RunSnapshot, artifact: str) -> dict | None:
             if isinstance(item, dict):
                 if producer.kind == "agent":
                     verify_saved_production(run, producer)
+                elif producer.kind == "deterministic_gate":
+                    _gate_pass(record.evidence["gate_pass"], producer, record.attempt_id)
                 return item
         raise ArtifactError(f"Artifact {artifact!r} lacks output evidence from stage {producer.id!r}")
     for stage in run.plan:

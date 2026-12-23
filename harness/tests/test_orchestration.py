@@ -12,11 +12,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
-from harness.artifacts import capture_files
+from harness.artifacts import ArtifactError, capture_files
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.opencode import OpenCodeAdapter
-from harness.orchestration import AdvanceStatus, CheckResult, SequentialOrchestrator
+from harness.orchestration import (
+    AdvanceStatus, CheckResult, SequentialOrchestrator, decide_approval, inspect_approval,
+)
 from harness.planning import Plan
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import Stage
@@ -265,6 +267,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(result.status, AdvanceStatus.INTERRUPTED)
         store = RunStore(self.root)
         attempt = store.inspect(second.id).stages["gate"]
+        self.assertEqual(attempt.evidence["gate_pass"]["version"], 1)
         self.assertEqual(attempt.evidence["gate_pass"]["attempt_id"], attempt.attempt_id)
         valid = {"artifacts": attempt.evidence["gate_pass"]["artifacts"]}
         content = output.read_bytes()
@@ -280,6 +283,85 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(recovered.stages["gate"].attempt_id, attempt.attempt_id)
         handler.assert_called_once()
         self.adapter.execute.assert_not_called()
+
+    def save_legacy_gate_pass(self, run, *, completed):
+        """Restore the gate evidence and status written by revision 1291a1e."""
+        with self.store.execution(run.id) as execution:
+            attempt_id = execution.start("gate")
+        evidence = {"inputs": {}, "starting_outputs": {}, "gate_pass": {
+            "attempt_id": attempt_id, "artifacts": {},
+        }}
+        if completed:
+            evidence.update(diagnostics="", artifacts={})
+        with closing(sqlite3.connect(self.store.database_path)) as db, db:
+            db.execute("UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = 'gate'",
+                       ("succeeded" if completed else "in_progress", json.dumps(evidence), run.id))
+        return attempt_id, evidence
+
+    def test_completed_legacy_pass_is_inspectable_but_cannot_authorize_work(self):
+        gate = stage("gate", "deterministic_gate")
+        agent = stage("next", dependencies=("gate",))
+        approval = stage("approval", "approval", outputs=("receipt",), dependencies=("gate",))
+        for following in ((), (agent,), (approval,)):
+            with self.subTest(following=following):
+                run = self.create(gate, *following, mapping={"receipt": files("receipt.json")})
+                _, evidence = self.save_legacy_gate_pass(run, completed=True)
+                store = RunStore(self.root)
+                runner = SequentialOrchestrator(store, self.adapter)
+                before = store.inspect(run.id)
+                self.assertEqual(before.stages["gate"].evidence, evidence)
+                result = runner.advance(run.id)
+                self.assertIs(result.status, AdvanceStatus.BLOCKED)
+                self.assertIn("unverifiable legacy pass", result.diagnostics)
+                if following == (approval,):
+                    with self.assertRaisesRegex(ArtifactError, "unverifiable legacy pass"):
+                        inspect_approval(store, run.id, "approval")
+                    with self.assertRaisesRegex(ArtifactError, "unverifiable legacy pass"):
+                        decide_approval(store, run.id, "approval", approved=True, review_id="previous-review-id")
+                    self.assertFalse((self.root / "receipt.json").exists())
+                self.assertEqual(store.inspect(run.id), before)
+        self.adapter.execute.assert_not_called()
+
+    def test_interrupted_legacy_pass_is_inspectable_but_cannot_recover(self):
+        run = self.create(stage("gate", "deterministic_gate"), stage("next", dependencies=("gate",)))
+        attempt_id, evidence = self.save_legacy_gate_pass(run, completed=False)
+        store = RunStore(self.root)
+        before = store.inspect(run.id)
+        self.assertEqual(before.stages["gate"].evidence, evidence)
+        resolution = {"attempt_id": attempt_id, "operator": "operator", "prior_work_stopped": True}
+        with self.assertRaisesRegex(RunStateError, "unverifiable legacy pass"):
+            store.resolve_interrupted(run.id, "gate", **resolution, evidence={"artifacts": {}})
+        self.assertEqual(store.inspect(run.id), before)
+        runner = SequentialOrchestrator(store, self.adapter)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+        stopped = store.resolve_interrupted(run.id, "gate", **resolution, stop_run=True)
+        self.assertIs(stopped.stages["gate"].status, StageStatus.STOPPED)
+        self.assertEqual(stopped.stages["gate"].evidence, evidence)
+        self.adapter.execute.assert_not_called()
+
+    def test_current_gate_pass_survives_reopen_and_authorizes_completion(self):
+        run = self.create(stage("gate", "deterministic_gate"), stage("next", dependencies=("gate",)))
+        handler = Mock(return_value=CheckResult(True))
+        runner = SequentialOrchestrator(self.store, self.adapter, checks={"gate": handler})
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+        store = RunStore(self.root)
+        self.assertEqual(store.inspect(run.id).stages["gate"].evidence["gate_pass"]["version"], 1)
+        runner = SequentialOrchestrator(store, self.adapter)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
+        handler.assert_called_once()
+        self.adapter.execute.assert_called_once()
+
+    def test_unknown_or_malformed_gate_evidence_version_is_rejected_on_reopen(self):
+        run = self.create(stage("gate", "deterministic_gate"))
+        _, evidence = self.save_legacy_gate_pass(run, completed=True)
+        for version in (True, "1", 1.0, None, 2):
+            with self.subTest(version=version):
+                evidence["gate_pass"]["version"] = version
+                with closing(sqlite3.connect(self.store.database_path)) as db, db:
+                    db.execute("UPDATE stages SET evidence = ? WHERE run_id = ?", (json.dumps(evidence), run.id))
+                with self.assertRaisesRegex(RunStateError, "Unsupported gate pass evidence format"):
+                    RunStore(self.root).inspect(run.id)
 
     def test_malformed_check_results_cannot_record_a_trusted_pass(self):
         for result in (

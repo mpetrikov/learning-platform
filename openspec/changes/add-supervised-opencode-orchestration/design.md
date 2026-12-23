@@ -52,6 +52,10 @@ See the [Astra report](review-astra.md) for the original findings and [tasks.md]
 - **F4.** Use the same production invariant at completion, recovery, and when relying on saved agent outputs. The starting snapshot and final evidence must account for every declared file output, showing changed digests for generated files and unchanged digests for explicitly reused originals. Older v2 records remain inspectable when proof is insufficient and cannot authorize further work.
 - **F5.** Validate the boolean decision and nonblank string identities before checking mutable evidence or publishing receipts.
 
+### Stage 9 — Gate Evidence Compatibility
+
+- **F6.** Store a format version inside each newly trusted deterministic gate pass. Keep the SQLite schema at version 2. The shared validator accepts the historical unversioned shape for inspection and requires the current format when using a pass as authority. A legacy pass cannot authorize recovery, a dependent stage, approval eligibility, or completion. Its saved evidence stays intact. The runner never upgrades it automatically because the original typed decision was not persisted. Operators can stop a legacy interrupted run.
+
 ## Risks / Trade-offs
 
 - A local lock controls harness calls. It cannot stop processes that survived an interruption. Operator checks are required before accepting recovered evidence.

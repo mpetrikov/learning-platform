@@ -61,3 +61,13 @@ The [independent follow-up review](review-astra-followup.md) records the finding
 - [x] 8.5 **F5** — Strictly validate approval inputs before inspecting mutable evidence or recording a decision. Test malformed decisions and identities and verify that invalid input leaves state and receipts untouched.
 
 Verification passed for all 123 offline tests, strict OpenSpec validation, and the CRLF-aware Git diff checks.
+
+## 9. Gate Evidence Compatibility
+
+The [third Astra review](review-astra-stage8.md) reproduced F6 on revision `dd1ccb3`.
+
+- [x] 9.1 **F6** — Version strictly validated deterministic gate passes within SQLite v2. Preserve older passes for inspection and block their use for recovery, dependent execution, approval eligibility, and completion.
+- [x] 9.2 **F6** — Add cross-version regressions for completed and interrupted passes and positive coverage for execution and recovery under the new contract.
+- [x] 9.3 Verify the complete offline suite, strict OpenSpec validation, and Git diffs. Update the roadmap.
+
+All 127 offline tests and strict OpenSpec validation passed. Cross-version probes using saved state from revision `1291a1e` confirmed that completed and interrupted legacy passes remain inspectable and cannot authorize work. Git diff checks passed.

@@ -27,6 +27,7 @@
 - [x] [Approval lifecycle and release integrity](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#6-approval-lifecycle--release-integrity). Release approval covers the integrated commit and quality evidence. SQLite preserves decisions and invalidations and supports explicit receipt reconciliation.
 - [x] [Operator and agent contracts](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#7-operator--agent-contracts). OpenCode validates timeouts before recording an attempt. QA and review requests include the JSON report contract for the current attempt and revision.
 - [x] [Execution invariant hardening](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#8-execution-invariant-hardening). The runner validates saved outcomes and agent production evidence, checks the integrated revision for indirect dependents, and requires typed check and approval decisions. All 123 offline tests and strict OpenSpec validation passed.
+- [x] [Gate evidence compatibility](../openspec/changes/add-supervised-opencode-orchestration/tasks.md#9-gate-evidence-compatibility). Versioned deterministic gate passes support supervised recovery. Older passes remain inspectable and cannot authorize work. All 127 offline tests and strict OpenSpec validation passed.
 
 #### Follow-up work
 
