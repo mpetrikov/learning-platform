@@ -10,6 +10,7 @@ from .artifacts import (
     ArtifactBinding, ArtifactError, ArtifactEvidence, GitRevisions, capture_files, require_distinct_files,
 )
 from .run_state import PlannedStage, RunSnapshot, StageStatus, _gate_pass
+from .workflow import REVIEW_RESPONSE
 
 
 REPORTS = frozenset({"test-results", "code-review-result", "design-review-result", "security-review-result"})
@@ -179,6 +180,14 @@ def prepare_outputs(
         if integrated is None or not integrated.revision:
             raise ArtifactError(f"Reports for {stage.id!r} require the integrated revision")
     paths, starting = {}, {}
+    if stage.output_contract == REVIEW_RESPONSE:
+        from .reviewer import review_destinations
+
+        paths = review_destinations(run, stage, fresh=True)
+        return paths, {
+            name: {path.relative_to(run.project_root).as_posix(): None for path in files}
+            for name, files in paths.items()
+        }
     for name in stage.outputs:
         binding = artifact_binding(run, name)
         if binding.kind == "revision" and stage.kind != "deterministic_gate":
@@ -249,6 +258,13 @@ def verify_saved_production(run: RunSnapshot, stage: PlannedStage) -> None:
     if stage.outputs:
         saved = run.stages[stage.id].evidence
         _verify_output_history(run, stage, saved, saved["artifacts"])
+        if stage.output_contract == REVIEW_RESPONSE:
+            from .reviewer import review_destinations
+
+            for name, files in review_destinations(run, stage, fresh=False).items():
+                current = asdict(capture_files(run.project_root, name, files))
+                if current != saved["artifacts"][name]:
+                    raise ArtifactError(f"Review output {name!r} differs from its saved evidence")
 
 
 def verify_production(

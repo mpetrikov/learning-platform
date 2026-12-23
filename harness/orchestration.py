@@ -10,6 +10,7 @@ from pathlib import Path
 from .approval_evidence import ApprovalReview
 from .artifacts import ArtifactError, ArtifactEvidence
 from .execution import AdapterTimeoutValidation, ExecutionAdapter, ExecutionRequest, ExecutionStatus, execution_evidence
+from .reviewer import publish_review_response, response_template
 from .run_state import (
     InterruptedAttemptError,
     PlannedStage,
@@ -23,6 +24,7 @@ from .run_state import (
     review_approval,
 )
 from .stage_evidence import REPORTS, artifact_binding, report_template
+from .workflow import REVIEW_RESPONSE
 
 
 class AdvanceStatus(StrEnum):
@@ -163,6 +165,10 @@ class SequentialOrchestrator:
                 evidence["execution"] = execution_evidence(result)
                 diagnostics = result.diagnostics
                 if result.status is ExecutionStatus.SUCCESS:
+                    if stage.output_contract == REVIEW_RESPONSE:
+                        execution.verify_gates(stage)
+                        published = publish_review_response(run, stage, attempt_id, result.text, inputs, paths)
+                        execution._record_review_publication(published)
                     status = AdvanceStatus.COMPLETED
                 elif result.status is ExecutionStatus.TIMEOUT:
                     status = AdvanceStatus.TIMED_OUT
@@ -170,7 +176,12 @@ class SequentialOrchestrator:
                     status = AdvanceStatus.FAILED
                     diagnostics = diagnostics or result.status.value
         except ArtifactError as exc:
-            status, diagnostics = AdvanceStatus.FAILED, str(exc)
+            status = AdvanceStatus.FAILED
+            if "execution" in evidence:
+                evidence["completion_error"] = str(exc)
+                diagnostics = "\n".join(filter(None, (diagnostics, str(exc))))
+            else:
+                diagnostics = str(exc)
         except Exception as exc:
             # The state remains in progress because external side effects are unknown.
             return AdvanceResult(AdvanceStatus.INTERRUPTED, stage.id, attempt_id, f"Attempt outcome is unknown: {exc}")
@@ -223,16 +234,29 @@ def _prompt(
     run: RunSnapshot, stage: PlannedStage, attempt_id: str, inputs: Mapping[str, ArtifactEvidence],
     paths: Mapping[str, tuple[Path, ...]],
 ) -> str:
-    generated, originals = {}, {}
-    for name, files in paths.items():
-        outputs = originals if artifact_binding(run, name).reuse_original else generated
-        outputs[name] = [path.relative_to(run.project_root).as_posix() for path in files]
     data = {
         "stage": stage.id,
         "change_references": run.change_refs,
         "original_inputs": {name: item.reference() for name, item in inputs.items()},
-        "expected_file_outputs": generated,
     }
+    if stage.output_contract == REVIEW_RESPONSE:
+        revision = inputs["integrated-revision"].revision
+        assert revision is not None
+        data["review_response"] = response_template(stage.id, attempt_id, revision)
+        return (
+            "Perform only the named SDLC review. Read the original inputs and use the recorded revision. "
+            "Use read-only inspection. Return exactly one JSON object as your entire response, using the "
+            "two artifact IDs in review_response as its keys. Replace the findings value with nonempty "
+            "Markdown, including any blockers or limits. Preserve the result identity fields and set passed "
+            "to the JSON boolean true only if the review passed. Harness publishes both files. "
+            "Do not write files, include destination paths, approve gates, or start a later stage.\n\n"
+            + json.dumps(data, ensure_ascii=False, indent=2)
+        )
+    generated, originals = {}, {}
+    for name, files in paths.items():
+        outputs = originals if artifact_binding(run, name).reuse_original else generated
+        outputs[name] = [path.relative_to(run.project_root).as_posix() for path in files]
+    data["expected_file_outputs"] = generated
     if originals:
         data["reused_original_outputs"] = originals
     report_instructions = ""

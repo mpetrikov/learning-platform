@@ -6,8 +6,10 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 
 class ArtifactError(ValueError):
@@ -125,6 +127,41 @@ def publish_file(path: Path, content: bytes) -> None:
         raise ArtifactError(f"Cannot publish artifact {path}: {exc}") from exc
 
 
+def publish_new_file(root: Path, relative: Path, content: bytes) -> None:
+    """Publish complete bytes to a fresh path without following directory links."""
+    if relative.anchor or not relative.parts or ".." in relative.parts:
+        raise ArtifactError("Publication requires a project-relative file path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with ExitStack() as directories:
+            directory = os.open(root, flags)
+            directories.callback(os.close, directory)
+            for part in relative.parts[:-1]:
+                try:
+                    child = os.open(part, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, dir_fd=directory)
+                    except FileExistsError:
+                        pass
+                    child = os.open(part, flags, dir_fd=directory)
+                directories.callback(os.close, child)
+                directory = child
+
+            temporary = f".harness-{uuid4().hex}"
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(temporary, relative.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            finally:
+                os.unlink(temporary, dir_fd=directory)
+    except OSError as exc:
+        raise ArtifactError(f"Cannot publish artifact {relative}: {exc}") from exc
+
+
 class GitRevisions:
     """Read commit evidence from the Git checkout at the exact project root."""
 
@@ -166,6 +203,12 @@ class GitRevisions:
         if self._git("rev-parse", "--verify", f"{revision}^{{commit}}") != revision:
             raise ArtifactError("The recorded revision does not identify a commit")
         return revision
+
+    def require_ignored(self, relative: Path) -> None:
+        try:
+            self._git("check-ignore", "--quiet", "--", f"./{relative.as_posix()}")
+        except ArtifactError as exc:
+            raise ArtifactError(f"Review output {relative} requires an untracked, Git-ignored path") from exc
 
     def changed_paths(self, baseline: str, candidate: str) -> set[str]:
         try:

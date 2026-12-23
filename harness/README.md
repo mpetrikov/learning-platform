@@ -97,7 +97,13 @@ Generated outputs must be new or have different content from the start of the at
 
 Older gate results and interrupted attempts may lack the starting output snapshot. The runner preserves their records and requires a new run for work that depends on such a gate. An operator can still stop an interrupted run.
 
-Supervised QA and review requests include a `json_reports` entry for each required report, with its project-relative path and a JSON template. The agent copies the supplied identity fields and sets `passed` to `true` or `false` according to the result.
+Supervised QA requests include a `json_reports` entry with the report path and JSON template. QA writes its mapped outputs and copies the supplied identity fields into the report.
+
+For new supervised runs, the code, design, and security reviewers use read-only tools. Each reviewer returns a single JSON object keyed by the two artifact IDs in the prompt's `review_response` template. The findings value is Markdown. The result uses the supplied identity fields and a boolean `passed`. Bind each ID to one fresh, project-relative, Git-ignored file owned by that stage. Harness validates both values and both bindings before writing either file. A `false` review records the findings and result and fails the quality gate.
+
+If publication is interrupted, use the `review_publication` artifacts from the saved attempt as recovery evidence. Harness records this evidence after verifying both files. If the record is absent, stop the interrupted run. Use fresh output paths when creating a replacement run.
+
+Existing runs keep the output contract in their saved plan. To use the reviewer response contract, create a fresh run from the current workflow with `python3 -m harness run create` and a mapping for the new output files.
 
 ## Run one prompt from Python
 

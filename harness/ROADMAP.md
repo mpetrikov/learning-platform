@@ -30,6 +30,7 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 - [x] [Operator and agent contracts](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#7-operator--agent-contracts). OpenCode validates timeouts before recording an attempt. QA and review requests include the JSON report contract for the current attempt and revision.
 - [x] [Execution invariant hardening](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#8-execution-invariant-hardening). The runner validates saved outcomes and agent production evidence, checks the integrated revision for indirect dependents, and requires typed check and approval decisions. All 123 offline tests and strict OpenSpec validation passed.
 - [x] [Gate evidence compatibility](../openspec/changes/archive/2026-12-23-add-supervised-opencode-orchestration/tasks.md#9-gate-evidence-compatibility). Versioned deterministic gate passes support supervised recovery. Older passes remain inspectable and cannot authorize work. All 127 offline tests and strict OpenSpec validation passed.
+- [x] [Reviewer permissions and report publication](../openspec/changes/fix-foundational-workflow-contracts/tasks.md#1-reviewer-permissions-h1). Code, design, and security reviewers keep read-only permissions. Harness validates both outputs from the current attempt and publishes them at the stage's mapped paths. All 140 offline tests and strict OpenSpec validation passed.
 
 #### Follow-up work
 

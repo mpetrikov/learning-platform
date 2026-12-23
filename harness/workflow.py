@@ -10,6 +10,8 @@ from pathlib import Path
 SCOPE_FLAGS = ("frontend", "backend", "ui-design", "security-sensitive")
 STAGE_TYPES = {"agent", "approval", "deterministic_gate"}
 HARNESS_DIR = Path(__file__).parent
+REVIEW_RESPONSE = "review-response-v1"
+REVIEW_STAGES = frozenset({"code-review", "design-review", "security-review"})
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class Stage:
     required_artifacts: tuple[str, ...]
     outputs: tuple[str, ...]
     modifies_source: bool
+    output_contract: str | None = None
 
     def applies_to(self, scope: Collection[str]) -> bool:
         return not self.applies_when_any or any(flag in scope for flag in self.applies_when_any)
@@ -114,7 +117,7 @@ def _parse_stage(raw: object, roles: Collection[str]) -> Stage:
     if not isinstance(modifies_source, bool):
         raise ValueError(f"{label} modifies_source must be a boolean")
 
-    return Stage(
+    stage = Stage(
         id=raw["id"],
         kind=kind,
         role=role,
@@ -127,7 +130,22 @@ def _parse_stage(raw: object, roles: Collection[str]) -> Stage:
         required_artifacts=_string_list(raw.get("required_artifacts"), f"{label} required_artifacts"),
         outputs=_string_list(raw.get("outputs"), f"{label} outputs"),
         modifies_source=modifies_source,
+        output_contract=raw.get("output_contract"),
     )
+    validate_output_contract(stage.id, stage.kind, stage.role, stage.outputs, modifies_source, stage.output_contract)
+    return stage
+
+
+def validate_output_contract(
+    stage_id: str, kind: str, role: str | None, outputs: tuple[str, ...],
+    modifies_source: bool, contract: object,
+) -> None:
+    if contract is not None and not (
+        contract == REVIEW_RESPONSE and stage_id in REVIEW_STAGES and kind == "agent"
+        and role == f"{stage_id}er" and not modifies_source
+        and set(outputs) == {f"{stage_id}-findings", f"{stage_id}-result"} and len(outputs) == 2
+    ):
+        raise ValueError(f"Stage {stage_id!r} has an invalid output contract")
 
 
 def _validate_scope(stages: Mapping[str, Stage], scope: set[str], external: set[str]) -> None:

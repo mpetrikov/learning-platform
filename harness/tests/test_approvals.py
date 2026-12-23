@@ -354,7 +354,6 @@ class ApprovalTests(unittest.TestCase):
             "design-review": "design-review-result",
             "security-review": "security-review-result",
         }
-        written_reports = set()
         integrated = None
 
         def execute(request):
@@ -372,7 +371,20 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(json.loads((request.cwd / approved).read_text(encoding="utf-8"))["decision"], "approve")
             if "integrated-revision" in message["original_inputs"]:
                 self.assertEqual(message["original_inputs"]["integrated-revision"], integrated)
-            if name in reports:
+            if "review_response" in message:
+                artifact = reports[name]
+                findings = f"{name}-findings"
+                response = message["review_response"]
+                attempt = self.store.inspect(run.id).stages[name].attempt_id
+                self.assertEqual(response.keys(), {findings, artifact})
+                self.assertEqual(response[artifact], {
+                    "artifact_id": artifact, "stage_id": name, "attempt_id": attempt,
+                    "revision": integrated, "passed": False,
+                })
+                response[findings] = f"Original {findings}"
+                response[artifact]["passed"] = True
+                return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text=json.dumps(response))
+            if name == "testing":
                 artifact = reports[name]
                 [contract] = message["json_reports"]
                 self.assertEqual(contract["path"], bindings[artifact]["paths"][0])
@@ -387,7 +399,6 @@ class ApprovalTests(unittest.TestCase):
                 })
                 report = {**contract["template"], "passed": True}
                 (request.cwd / contract["path"]).write_text(json.dumps(report), encoding="utf-8")
-                written_reports.add(artifact)
             else:
                 self.assertNotIn("json_reports", message)
             for artifact, paths in message["expected_file_outputs"].items():
@@ -444,7 +455,9 @@ class ApprovalTests(unittest.TestCase):
 
         self.assertEqual(reviewed, [item.id for item in stages if item.kind == "approval"])
         self.assertEqual(calls, [item.id for item in stages if item.kind == "agent"])
-        self.assertEqual(written_reports, set(reports.values()))
+        for artifact in reports.values():
+            [path] = bindings[artifact]["paths"]
+            self.assertIs(json.loads((self.root / path).read_text(encoding="utf-8"))["passed"], True)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
         saved = store.inspect(run.id).stages
         self.assertTrue(all(record.status is StageStatus.SUCCEEDED for record in saved.values()))

@@ -4,9 +4,9 @@ Apply this plan after the maintainer approves the design. Use the two delta spec
 
 ## 1. Reviewer permissions (H1)
 
-- [ ] 1.1 Define the supervised reviewer response contract and selection for the updated workflow. Supply exactly the stage's findings and result IDs and the report template for the current attempt. Preserve QA behavior and document saved-run compatibility.
-- [ ] 1.2 Implement stage-scoped validation and publication using existing artifact handling. Keep reviewer edit, bash, and task denials. Verify report identity, destination ownership, evidence freshness, and integrated revision before accepting completion.
-- [ ] 1.3 Test all three reviewers offline with the effective OpenCode permission rules and fixture adapter responses. Cover fresh authorized outputs, denied direct tool writes, QA compatibility, invalid or foreign artifacts, protected or aliased paths, false results, partial publication, and recovery without replay. Include a version-gated OpenCode 1.19.6 configuration check that submits no prompt.
+- [x] 1.1 Define the supervised reviewer response contract and selection for the updated workflow. Supply exactly the stage's findings and result IDs and the report template for the current attempt. Preserve QA behavior and document saved-run compatibility.
+- [x] 1.2 Implement stage-scoped validation and publication using existing artifact handling. Keep reviewer edit, bash, and task denials. Verify report identity, destination ownership, evidence freshness, and integrated revision before accepting completion.
+- [x] 1.3 Test all three reviewers offline with the effective OpenCode permission rules and fixture adapter responses. Cover fresh authorized outputs, denied direct tool writes, QA compatibility, invalid or foreign artifacts, protected or aliased paths, false results, partial publication, and recovery without replay. Include a version-gated OpenCode 1.19.6 configuration check that submits no prompt.
 
 ## 2. Original artifact handoffs (M1 and M2)
 

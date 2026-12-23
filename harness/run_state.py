@@ -18,7 +18,7 @@ from uuid import uuid4
 from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_file
 from .execution import ExecutionStatus, validate_execution_evidence
 from .planning import Plan
-from .workflow import STAGE_TYPES
+from .workflow import REVIEW_RESPONSE, STAGE_TYPES, validate_output_contract
 
 if TYPE_CHECKING:
     from .approval_evidence import ApprovalReview
@@ -86,6 +86,7 @@ class PlannedStage:
     required_artifacts: tuple[str, ...]
     outputs: tuple[str, ...]
     modifies_source: bool
+    output_contract: str | None = None
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,14 @@ def _verify_completion(
     from .stage_evidence import completion_evidence, verify_production
 
     expected = _validate_artifact_records(claimed, stage.outputs) if claimed is not None else None
+    if stage.output_contract == REVIEW_RESPONSE:
+        from .reviewer import review_destinations
+
+        publication = started.get("review_publication")
+        if publication is None or (expected is not None and expected != publication):
+            raise ArtifactError("Completion requires both outputs from the recorded Harness review publication")
+        review_destinations(run, stage, fresh=False)
+        expected = publication
     actual = completion_evidence(run, stage, started["inputs"], revisions, check_checkout=check_checkout)
     if expected is not None and actual != expected:
         raise ArtifactError("Output evidence differs from the declared files or revisions")
@@ -507,10 +516,12 @@ def _read_plan(value: str) -> tuple[tuple[PlannedStage, ...], tuple[str, ...]]:
         modifies_source = raw["modifies_source"]
         if not seen.issuperset(dependencies) or not isinstance(modifies_source, bool):
             raise ValueError(f"invalid dependencies or source access for {stage_id}")
-        stages.append(PlannedStage(
+        stage = PlannedStage(
             stage_id, kind, role, dependencies, _strings(raw["required_artifacts"]),
-            _strings(raw["outputs"]), modifies_source,
-        ))
+            _strings(raw["outputs"]), modifies_source, raw.get("output_contract"),
+        )
+        validate_output_contract(stage_id, kind, role, stage.outputs, modifies_source, stage.output_contract)
+        stages.append(stage)
         seen.add(stage_id)
     skipped = _strings(payload["skipped"])
     if seen.intersection(skipped) or len(set(skipped)) != len(skipped):
@@ -531,7 +542,7 @@ def _save_plan(plan: Plan) -> str:
                 inputs.extend(artifacts)
         stages.append(PlannedStage(
             stage.id, stage.kind, stage.role, stage.dependencies_for(active),
-            tuple(dict.fromkeys(inputs)), stage.outputs, stage.modifies_source,
+            tuple(dict.fromkeys(inputs)), stage.outputs, stage.modifies_source, stage.output_contract,
         ))
     encoded = _dumps({"stages": [asdict(stage) for stage in stages], "skipped": [s.id for s in plan.skipped]})
     _read_plan(encoded)
@@ -682,7 +693,8 @@ class RunStore:
                 ):
                     raise ValueError("invalid starting output evidence")
             if status is StageStatus.IN_PROGRESS and (
-                row["stopped"] or resolution is not None or evidence.keys() - {"inputs", "starting_outputs", "gate_pass"}
+                row["stopped"] or resolution is not None
+                or evidence.keys() - {"inputs", "starting_outputs", "gate_pass", "review_publication"}
             ):
                 raise ValueError("invalid in-progress attempt")
             if "gate_pass" in evidence:
@@ -691,12 +703,27 @@ class RunStore:
                 ):
                     raise ValueError("unexpected gate pass")
                 _gate_pass(evidence["gate_pass"], stage, attempt_id, allow_legacy=True)
+            if "review_publication" in evidence:
+                if stage.output_contract != REVIEW_RESPONSE or status not in (
+                    StageStatus.IN_PROGRESS, StageStatus.SUCCEEDED, StageStatus.STOPPED,
+                ):
+                    raise ValueError("unexpected review publication")
+                publication = _validate_artifact_records(evidence["review_publication"], stage.outputs)
+                starting = evidence.get("starting_outputs", {})
+                if set(starting) != set(publication) or any(
+                    item["kind"] != "files" or len(item["files"]) != 1
+                    or starting[name] != dict.fromkeys(item["files"])
+                    for name, item in publication.items()
+                ):
+                    raise ValueError("invalid review publication paths")
             if status is StageStatus.SUCCEEDED:
                 outputs = _validate_artifact_records(evidence["artifacts"], stage.outputs)
                 if stage.kind == "deterministic_gate" and _gate_pass(
                     evidence["gate_pass"], stage, attempt_id, allow_legacy=True,
                 ) != outputs:
                     raise ValueError("saved gate pass differs from output evidence")
+                if stage.output_contract == REVIEW_RESPONSE and evidence.get("review_publication") != outputs:
+                    raise ValueError("saved review publication differs from output evidence")
             if resolution is not None:
                 operator = resolution.get("operator")
                 recorded_at = resolution.get("recorded_at")
@@ -709,7 +736,7 @@ class RunStore:
                 ):
                     raise ValueError("invalid interruption resolution")
             if status is StageStatus.STOPPED and (
-                resolution is None or evidence.keys() - {"inputs", "starting_outputs", "gate_pass"}
+                resolution is None or evidence.keys() - {"inputs", "starting_outputs", "gate_pass", "review_publication"}
             ):
                 raise ValueError("invalid stopped attempt")
             stages[stage.id] = StageRecord(status, attempt_id, evidence, resolution, started_order)
@@ -1009,6 +1036,19 @@ class RunExecution:
         self._write_outcome(StageStatus.IN_PROGRESS, evidence)
         self._evidence = evidence
 
+    def _record_review_publication(self, published: Mapping[str, ArtifactEvidence]) -> None:
+        stage = self._stage
+        if (
+            stage is None or stage.output_contract != REVIEW_RESPONSE or self._attempt_id is None
+            or self._finished or "review_publication" in self._evidence
+        ):
+            raise RunStateError("This execution cannot record a review publication")
+        claimed = {name: asdict(item) for name, item in published.items()}
+        evidence = {**self._evidence, "review_publication": claimed}
+        _verify_completion(self.snapshot, stage, self._attempt_id, evidence, {}, claimed)
+        self._write_outcome(StageStatus.IN_PROGRESS, evidence)
+        self._evidence = evidence
+
     def finish(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
         stage = self._stage
         if stage is None or self._finished:
@@ -1018,7 +1058,7 @@ class RunExecution:
         ):
             raise RunStateError(f"Invalid final attempt status: {status}")
         if not isinstance(evidence, Mapping) or evidence.keys() & {
-            "artifacts", "inputs", "gate_pass", "gate_invalidation", "starting_outputs",
+            "artifacts", "inputs", "gate_pass", "gate_invalidation", "starting_outputs", "review_publication",
         }:
             raise RunStateError("Completion evidence is recorded by the run store")
         try:
@@ -1037,6 +1077,8 @@ class RunExecution:
                 except ValueError as exc:
                     raise ArtifactError(str(exc)) from exc
                 saved["gate_pass"] = gate_pass
+            if stage.output_contract == REVIEW_RESPONSE:
+                saved["review_publication"] = self._evidence.get("review_publication")
             saved["artifacts"] = _verify_completion(
                 self.snapshot, stage, self._attempt_id, self._evidence, _output_revisions(claimed or {}), claimed,
             )

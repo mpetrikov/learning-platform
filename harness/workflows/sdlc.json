@@ -137,6 +137,7 @@
       "id": "code-review",
       "type": "agent",
       "role": "code-reviewer",
+      "output_contract": "review-response-v1",
       "applies_when_any": [],
       "dependencies": ["integration", "requirements", "architecture"],
       "conditional_dependencies": {
@@ -151,6 +152,7 @@
       "id": "design-review",
       "type": "agent",
       "role": "design-reviewer",
+      "output_contract": "review-response-v1",
       "applies_when_any": ["ui-design"],
       "dependencies": ["integration", "requirements", "ux-ui-design", "ux-ui-approval"],
       "required_artifacts": [
@@ -164,6 +166,7 @@
       "id": "security-review",
       "type": "agent",
       "role": "security-reviewer",
+      "output_contract": "review-response-v1",
       "applies_when_any": ["security-sensitive"],
       "dependencies": ["integration", "requirements", "architecture"],
       "required_artifacts": ["integrated-revision", "specifications", "technical-design", "api-contracts"],
