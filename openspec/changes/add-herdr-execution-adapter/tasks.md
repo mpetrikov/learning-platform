@@ -18,3 +18,4 @@ Use the [agent-execution delta](specs/agent-execution/spec.md) for acceptance cr
 ## 3. Integration verification
 
 - [ ] 3.1 Run the full unit suite and an end-to-end Herdr attempt with a fake OpenCode executable in a disposable local session. Verify that the attempt leaves neither its pane nor workspace behind and preserves a separate baseline workspace. Verify both planning modes launch no agent, validate the OpenSpec change strictly, and mark the Herdr adapter milestone complete in `harness/ROADMAP.md` after verification.
+- [ ] 3.2 Document a reproducible milestone 7 smoke test for the local OpenCode–Herdr integration. Record the qualified versions, sanitized configuration prerequisites, offline commands, expected results, and observed results. Distinguish the local integration smoke test from adapter qualification in task 1.1 and link the [foundation review](../fix-foundational-workflow-contracts/review-astra-foundation.md) for L3.
